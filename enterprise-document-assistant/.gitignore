@@ -1,0 +1,23 @@
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Virtual environments
+venv/
+venv313/
+
+# Secrets
+.env
+.env.*
+
+# Uploaded documents
+uploads/
+
+# ChromaDB
+chroma_db/
+
+# IDE and OS
+.vscode/
+.DS_Store
