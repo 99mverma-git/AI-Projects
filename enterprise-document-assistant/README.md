@@ -217,20 +217,25 @@ For the raw API (handy for testing with curl), open Swagger UI:
 
 ## Using the Web UI
 
-1. **Upload a PDF** with the form at the top left. It is indexed with Ollama
+![Web UI, dark theme](docs/ui-dark.png)
+
+1. **Upload a PDF** by dropping it on the upload box (or clicking it). It is indexed with Ollama
    embeddings, then selected automatically.
 2. **Pick a document** from the Documents list (all uploaded documents are
    kept between restarts).
 3. **Chat** in the box at the bottom. Press Enter to send, Shift+Enter for a
-   new line. Each answer shows the pages it used as "Page N" chips, and
-   "How the agent worked" expands to show every tool call.
+   new line, or click one of the suggested questions. Each answer shows the
+   pages it used as "p. N" source chips, and "How I worked it out" expands
+   to show every tool call the agent made.
 4. **Edits.** When you ask for a change (e.g. "Change 20 days to 25 days"),
-   the agent proposes it and a yellow *Proposed edits* panel shows the old
-   and new text. Click **Apply** to save a new version, or **Reject** to drop
+   the agent proposes it and a *Proposed edits* panel shows the text
+   before and after, with the changed words highlighted. Click **Apply** to save a new version, or **Reject** to drop
    it. Typing "yes" in the chat works too.
 5. **Versions.** The Versions list shows every version with its summary.
    Download any of them as `.md` or `.docx`.
-6. **New chat** starts a fresh conversation. Otherwise the browser remembers
+6. **Theme.** The sun/moon button in the top right switches between the
+   dark and light themes (remembered by your browser).
+7. **New chat** starts a fresh conversation. Otherwise the browser remembers
    your conversation per document, even after a page reload.
 
 Answers come from your local Ollama model, so the first reply can take a
