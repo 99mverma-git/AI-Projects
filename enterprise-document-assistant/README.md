@@ -24,6 +24,7 @@ It also includes a **document agent** (agentic AI): a tool-calling LLM that hold
 - Agent edits with a propose -> confirm -> apply workflow.
 - Versioned edits (the original PDF is never changed) with re-indexing of edited pages.
 - Export any version to Markdown or DOCX.
+- Browser chat UI (no build step): upload, chat with citations, apply/reject edits, download versions.
 
 ## Architecture
 
@@ -142,6 +143,7 @@ enterprise-document-assistant/
 |-- semantic_retrieval.py  Semantic search within one document
 |-- document_store.py      Persistent documents, versions and text edits
 |-- exporter.py            Markdown / DOCX export
+|-- static/                Web UI (index.html, app.js, style.css)
 |-- chunking.py
 |-- retrieval.py           Keyword retrieval (early experiment)
 |-- agent/
@@ -202,15 +204,45 @@ Start FastAPI:
 
     uvicorn main:app --reload
 
-Open Swagger UI:
+Open the web UI in your browser:
+
+    http://127.0.0.1:8000
+
+That's it: there is nothing else to install or build. The page is plain
+HTML/CSS/JavaScript in `static/`, served by the same FastAPI server.
+
+For the raw API (handy for testing with curl), open Swagger UI:
 
     http://127.0.0.1:8000/docs
+
+## Using the Web UI
+
+1. **Upload a PDF** with the form at the top left. It is indexed with Ollama
+   embeddings, then selected automatically.
+2. **Pick a document** from the Documents list (all uploaded documents are
+   kept between restarts).
+3. **Chat** in the box at the bottom. Press Enter to send, Shift+Enter for a
+   new line. Each answer shows the pages it used as "Page N" chips, and
+   "How the agent worked" expands to show every tool call.
+4. **Edits.** When you ask for a change (e.g. "Change 20 days to 25 days"),
+   the agent proposes it and a yellow *Proposed edits* panel shows the old
+   and new text. Click **Apply** to save a new version, or **Reject** to drop
+   it. Typing "yes" in the chat works too.
+5. **Versions.** The Versions list shows every version with its summary.
+   Download any of them as `.md` or `.docx`.
+6. **New chat** starts a fresh conversation. Otherwise the browser remembers
+   your conversation per document, even after a page reload.
+
+Answers come from your local Ollama model, so the first reply can take a
+while (the model has to load). If you see "Unable to connect to Ollama",
+start Ollama and try again.
 
 ## API Endpoints
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | / | Application welcome endpoint |
+| GET | / | Web UI (open in a browser) |
+| GET | /status | Application status and configured models |
 | POST | /upload | Upload and process a PDF |
 | GET | /documents | List uploaded documents |
 | GET | /documents/{document_id} | Document text (latest, or `?version=N`) |
@@ -256,7 +288,6 @@ chat model), so it runs anywhere:
 - Support for DOCX and additional document formats.
 - Improved answer evaluation and relevance filtering.
 - Authentication and user-level document access.
-- Frontend interface for document upload and chat.
 - Streaming agent responses.
 - Write edits back into DOCX/PDF layout instead of plain text exports.
 - Automated RAG evaluation.

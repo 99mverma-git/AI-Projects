@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Enterprise Document Assistant</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1>Enterprise Document Assistant</h1>
+    <span id="status" class="status">Connecting...</span>
+  </header>
+
+  <div class="layout">
+    <!-- LEFT: upload, documents, versions -->
+    <aside class="sidebar">
+      <section class="panel">
+        <h2>Upload a PDF</h2>
+        <form id="upload-form">
+          <input id="file-input" type="file" accept="application/pdf,.pdf" required>
+          <button type="submit" id="upload-btn">Upload and index</button>
+        </form>
+        <p id="upload-msg" class="hint"></p>
+      </section>
+
+      <section class="panel">
+        <h2>Documents</h2>
+        <ul id="doc-list" class="list"></ul>
+        <p id="doc-empty" class="hint">No documents yet. Upload a PDF to start.</p>
+      </section>
+
+      <section class="panel" id="versions-panel" hidden>
+        <h2>Versions</h2>
+        <ul id="version-list" class="list"></ul>
+      </section>
+    </aside>
+
+    <!-- RIGHT: chat with the agent -->
+    <main class="chat">
+      <div class="chat-header">
+        <div>
+          <strong id="doc-title">No document selected</strong>
+          <span id="doc-meta" class="hint"></span>
+        </div>
+        <button id="new-chat-btn" class="secondary" disabled>New chat</button>
+      </div>
+
+      <div id="messages" class="messages">
+        <div class="empty-chat">
+          Pick a document on the left, then ask a question or ask for an edit,
+          for example <em>"How many days of annual leave do employees get?"</em> or
+          <em>"Change 20 days to 25 days"</em>.
+        </div>
+      </div>
+
+      <div id="pending" class="pending" hidden>
+        <div class="pending-header">
+          <strong>Proposed edits</strong>
+          <span>
+            <button id="apply-all-btn">Apply all</button>
+            <button id="reject-all-btn" class="secondary">Reject all</button>
+          </span>
+        </div>
+        <div id="pending-list"></div>
+      </div>
+
+      <form id="chat-form" class="composer">
+        <textarea id="chat-input" rows="2" placeholder="Ask about the document or request an edit... (Enter to send, Shift+Enter for a new line)" disabled></textarea>
+        <button type="submit" id="send-btn" disabled>Send</button>
+      </form>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

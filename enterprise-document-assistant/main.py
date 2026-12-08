@@ -111,13 +111,15 @@ STORAGE:
 """
 
 
+from pathlib import Path
 from typing import List, Literal, Optional
 import uuid
 
 import fitz
 import requests
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import config
@@ -170,6 +172,10 @@ class EditSelection(BaseModel):
 
 config.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
+# The browser UI (plain HTML/CSS/JS, no build step) lives in static/.
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
 
 def _get_document_or_404(document_id):
     try:
@@ -200,11 +206,18 @@ def _ollama_error(error):
 
 
 # ---------------------------------------------------------
-# 2. HOME ENDPOINT
+# 2. WEB UI AND STATUS ENDPOINTS
 # ---------------------------------------------------------
 
-@app.get("/")
-def home():
+@app.get("/", include_in_schema=False)
+def web_ui():
+
+    # Open http://127.0.0.1:8000 in a browser to use the chat UI.
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/status")
+def status():
 
     return {
         "message": "Enterprise Document Assistant",

@@ -95,3 +95,13 @@ def test_errors(client, uploaded):
         "document_id": uploaded, "message": "x", "session_id": "missing"
     }).status_code == 404
     assert client.get(f"/documents/{uploaded}/export?format=pdf").status_code == 422
+
+
+def test_web_ui_is_served(client):
+    page = client.get("/")
+    assert page.status_code == 200
+    assert "text/html" in page.headers["content-type"]
+    assert "/static/app.js" in page.text
+    assert client.get("/static/app.js").status_code == 200
+    assert client.get("/static/style.css").status_code == 200
+    assert client.get("/status").json()["status"] == "Application is running"
