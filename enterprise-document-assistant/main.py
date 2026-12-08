@@ -52,6 +52,19 @@ HOW THE APPLICATION WORKS (END-TO-END):
     FastAPI returns the generated answer and source details
     to the user.
 
+11. DOCUMENT AGENT (agentic AI):
+    POST /agent/chat talks to an agent instead of a fixed
+    pipeline. The LLM decides which tools to call (search,
+    read pages, propose/apply edits), observes the results
+    and repeats until it can answer. Conversation history is
+    kept per session, so follow-up questions work.
+
+12. EDITING AND VERSIONS:
+    The agent proposes edits; the user confirms them; then a
+    new version of the extracted text is saved and the edited
+    pages are re-indexed. The original PDF is never changed.
+    Any version can be exported to Markdown or DOCX.
+
 =========================================================
 TECHNOLOGIES USED:
 =========================================================
@@ -62,7 +75,8 @@ TECHNOLOGIES USED:
 - ChromaDB: Persistent vector database.
 - Ollama: Runs language and embedding models locally.
 - nomic-embed-text: Generates text embeddings.
-- llama3.2:1b: Generates answers from retrieved context.
+- llama3.2:1b: Generates answers for the simple /ask endpoint.
+- qwen2.5:7b (configurable): Tool-calling model for the agent.
 - Pydantic: Validates incoming API request data.
 
 =========================================================
@@ -79,28 +93,42 @@ QUERY PHASE:
 Question -> Question Embedding -> Semantic Retrieval
     -> Relevant Context -> LLM -> Answer
 
+AGENT PHASE:
+Message -> LLM decides -> Tool (search / read / edit)
+    -> Observation -> LLM decides ... -> Answer
+
 =========================================================
 STORAGE:
 =========================================================
 
 - Original PDF files: uploads/ directory.
 - Embeddings, chunks and metadata: chroma_db/ directory.
-- Temporary document information: Python dictionary.
+- Document text and versions: documents/ directory.
+- Chat sessions and pending edits: sessions/ directory.
 - Ollama models: Managed locally by Ollama.
 
 =========================================================
 """
 
 
-from fastapi import FastAPI, UploadFile, File, HTTPException
-from pathlib import Path
-from pydantic import BaseModel
-from chunking import split_text
-from semantic_retrieval import retrieve_semantic_chunks
-import chromadb
-import fitz
+from typing import List, Literal, Optional
 import uuid
+
+import fitz
 import requests
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
+
+import config
+import document_store
+import exporter
+import ollama_client
+from agent import DocumentAgent
+from agent import edits as agent_edits
+from agent import sessions
+from indexing import index_pages
+from semantic_retrieval import retrieve_semantic_chunks
 
 
 # ---------------------------------------------------------
@@ -109,8 +137,9 @@ import requests
 
 app = FastAPI(
     title="Enterprise Document Assistant",
-    description="Upload, process, store and retrieve PDF documents using RAG",
-    version="2.0.0"
+    description="RAG question answering and an agent that can answer "
+                "questions about and edit PDF documents",
+    version="3.0.0"
 )
 
 
@@ -119,47 +148,59 @@ class AskRequest(BaseModel):
     question: str
 
 
-# ---------------------------------------------------------
-# 2. INITIALIZE STORAGE
-# ---------------------------------------------------------
-
-UPLOAD_DIR = Path("uploads")
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-
-# Persistent ChromaDB client.
-# Data remains saved even after the application restarts.
-chroma_client = chromadb.PersistentClient(path="./chroma_db")
-
-collection = chroma_client.get_or_create_collection(
-    name="enterprise_documents"
-)
-
-# Temporary application-level document information.
-documents = {}
-
-
-# ---------------------------------------------------------
-# 3. GENERATE EMBEDDINGS
-# ---------------------------------------------------------
-
-def generate_embeddings(texts):
-
-    response = requests.post(
-        "http://localhost:11434/api/embed",
-        json={
-            "model": "nomic-embed-text",
-            "input": texts
-        },
-        timeout=120
+class ChatRequest(BaseModel):
+    document_id: str
+    message: str = Field(min_length=1)
+    session_id: Optional[str] = Field(
+        default=None,
+        description="Omit to start a new conversation."
+    )
+    auto_apply: bool = Field(
+        default=False,
+        description="Apply proposed edits without asking for confirmation."
     )
 
-    response.raise_for_status()
 
-    return response.json()["embeddings"]
+class EditSelection(BaseModel):
+    edit_ids: Optional[List[str]] = Field(
+        default=None,
+        description="Omit to select all pending edits."
+    )
+
+
+config.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _get_document_or_404(document_id):
+    try:
+        return document_store.get_document(document_id)
+    except document_store.DocumentNotFound:
+        raise HTTPException(status_code=404, detail="Document not found")
+
+
+def _get_session_or_404(session_id):
+    try:
+        return sessions.load_session(session_id)
+    except sessions.SessionNotFound:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+
+
+def _ollama_error(error):
+    if isinstance(error, requests.exceptions.Timeout):
+        return HTTPException(status_code=504, detail="Ollama request timed out")
+    if isinstance(error, requests.exceptions.ConnectionError):
+        return HTTPException(
+            status_code=503,
+            detail="Unable to connect to Ollama. Make sure Ollama is running."
+        )
+    if isinstance(error, requests.exceptions.HTTPError) and error.response is not None:
+        detail = error.response.text[:300]
+        return HTTPException(status_code=502, detail=f"Ollama error: {detail}")
+    return HTTPException(status_code=502, detail="Error communicating with Ollama")
 
 
 # ---------------------------------------------------------
-# 4. HOME ENDPOINT
+# 2. HOME ENDPOINT
 # ---------------------------------------------------------
 
 @app.get("/")
@@ -167,13 +208,17 @@ def home():
 
     return {
         "message": "Enterprise Document Assistant",
-        "status": "Application is running"
+        "status": "Application is running",
+        "models": {
+            "embeddings": config.EMBED_MODEL,
+            "ask": config.LLM_MODEL,
+            "agent": config.AGENT_MODEL,
+        }
     }
 
 
-
 # ---------------------------------------------------------
-# 5. PDF UPLOAD AND RAG INDEXING
+# 3. PDF UPLOAD AND RAG INDEXING
 # ---------------------------------------------------------
 
 @app.post("/upload")
@@ -199,111 +244,42 @@ async def upload_pdf(file: UploadFile = File(...)):
             )
 
         # Extract text page by page.
-        document = fitz.open(
-            stream=contents,
-            filetype="pdf"
-        )
-
-        extracted_text = ""
-        page_texts = []
-
-        for page_number, page in enumerate(document, start=1):
-
-            page_text = page.get_text()
-
-            extracted_text += page_text + "\n"
-
-            page_texts.append({
-                "page_number": page_number,
-                "text": page_text
-            })
-
-        page_count = len(document)
-
+        document = fitz.open(stream=contents, filetype="pdf")
+        pages = [page.get_text() for page in document]
         document.close()
         document = None
 
-        if not extracted_text.strip():
+        if not "".join(pages).strip():
             raise HTTPException(
                 status_code=400,
                 detail="No extractable text found in PDF"
             )
 
-        # Generate document ID.
         document_id = str(uuid.uuid4())
 
-        # Save original PDF.
-        file_path = UPLOAD_DIR / f"{document_id}.pdf"
-        file_path.write_bytes(contents)
+        # Chunk, embed and store every page in ChromaDB.
+        # Done before saving anything so a failure leaves no half-registered document.
+        total_chunks = index_pages(document_id, file.filename, pages)
 
-        # Split each page into chunks.
-        # This allows us to preserve the original page number.
-        chunks = []
-        chunk_pages = []
-
-        for page in page_texts:
-
-            page_chunks = split_text(
-                page["text"],
-                chunk_size=500,
-                chunk_overlap=100
-            )
-
-            for chunk in page_chunks:
-
-                chunks.append(chunk)
-                chunk_pages.append(page["page_number"])
-
-        if not chunks:
+        if total_chunks == 0:
             raise HTTPException(
                 status_code=400,
                 detail="No text chunks could be generated"
             )
 
-        # Generate an embedding for every chunk.
-        embeddings = generate_embeddings(chunks)
+        # Save the original PDF (never modified afterwards).
+        file_path = config.UPLOAD_DIR / f"{document_id}.pdf"
+        file_path.write_bytes(contents)
 
-        # Create unique IDs for every chunk.
-        chunk_ids = [
-            f"{document_id}_chunk_{i}"
-            for i in range(len(chunks))
-        ]
-
-        # Store metadata alongside every chunk.
-        metadatas = [
-            {
-                "document_id": document_id,
-                "filename": file.filename,
-                "chunk_index": i,
-                "page_number": chunk_pages[i],
-                "total_pages": page_count
-            }
-            for i in range(len(chunks))
-        ]
-
-        # Store chunks, embeddings and metadata in ChromaDB.
-        collection.upsert(
-            ids=chunk_ids,
-            documents=chunks,
-            embeddings=embeddings,
-            metadatas=metadatas
-        )
-
-        # Keep document information in application memory.
-        documents[document_id] = {
-            "filename": file.filename,
-            "total_pages": page_count,
-            "extracted_text": extracted_text,
-            "chunks": chunks,
-            "file_path": str(file_path)
-        }
+        # Register the document and its original text (version 0).
+        document_store.create_document(document_id, file.filename, file_path, pages)
 
         return {
             "message": "Document uploaded and indexed successfully",
             "document_id": document_id,
             "filename": file.filename,
-            "total_pages": page_count,
-            "total_chunks": len(chunks),
+            "total_pages": len(pages),
+            "total_chunks": total_chunks,
             "stored_in_vector_database": True
         }
 
@@ -333,30 +309,84 @@ async def upload_pdf(file: UploadFile = File(...)):
 
 
 # ---------------------------------------------------------
-# 6. DOCUMENT RETRIEVAL ENDPOINT
+# 4. DOCUMENT ENDPOINTS (persistent, versioned)
 # ---------------------------------------------------------
 
+@app.get("/documents")
+def list_documents():
+
+    return {"documents": document_store.list_documents()}
+
+
 @app.get("/documents/{document_id}")
-def get_document(document_id: str):
+def get_document(document_id: str, version: Optional[int] = None):
 
-    document = documents.get(document_id)
+    meta = _get_document_or_404(document_id)
 
-    if document is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Document not found in application memory"
-        )
+    try:
+        pages = document_store.get_pages(document_id, version)
+    except document_store.DocumentNotFound:
+        raise HTTPException(status_code=404, detail="Version not found")
 
     return {
         "document_id": document_id,
-        "filename": document["filename"],
-        "total_pages": document["total_pages"],
-        "extracted_text": document["extracted_text"]
+        "filename": meta["filename"],
+        "total_pages": meta["total_pages"],
+        "current_version": meta["current_version"],
+        "version": meta["current_version"] if version is None else version,
+        "extracted_text": "\n".join(pages)
     }
 
 
+@app.get("/documents/{document_id}/versions")
+def list_versions(document_id: str):
+
+    _get_document_or_404(document_id)
+    return {
+        "document_id": document_id,
+        "versions": document_store.list_versions(document_id)
+    }
+
+
+@app.get("/documents/{document_id}/export")
+def export_document(
+    document_id: str,
+    format: Literal["md", "docx"] = Query("md"),
+    version: Optional[int] = None,
+):
+
+    meta = _get_document_or_404(document_id)
+
+    if version is None:
+        version = meta["current_version"]
+
+    try:
+        pages = document_store.get_pages(document_id, version)
+    except document_store.DocumentNotFound:
+        raise HTTPException(status_code=404, detail="Version not found")
+
+    stem = meta["filename"].rsplit(".", 1)[0]
+    name = f"{stem}_v{version}"
+
+    if format == "docx":
+        content = exporter.to_docx(meta["filename"], pages, version)
+        media_type = (
+            "application/vnd.openxmlformats-officedocument."
+            "wordprocessingml.document"
+        )
+    else:
+        content = exporter.to_markdown(meta["filename"], pages, version)
+        media_type = "text/markdown; charset=utf-8"
+
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{name}.{format}"'}
+    )
+
+
 # ---------------------------------------------------------
-# 7. RAG QUESTION-ANSWERING ENDPOINT
+# 5. RAG QUESTION-ANSWERING ENDPOINT (classic pipeline)
 # ---------------------------------------------------------
 
 @app.post("/ask")
@@ -365,9 +395,6 @@ def ask_question(request: AskRequest):
     try:
 
         # Step 1: Retrieve relevant chunks from the selected document.
-        # Semantic retrieval and document filtering are handled
-        # inside semanticretrieval.py.
-
         retrieved_chunks = retrieve_semantic_chunks(
             question=request.question,
             document_id=request.document_id,
@@ -383,14 +410,14 @@ def ask_question(request: AskRequest):
 
         # Step 3: Prepare retrieved chunks as context for the LLM.
         context = ""
-        
-        for index, chunk in enumerate(retrieved_chunks):
+
+        for chunk in retrieved_chunks:
 
             metadata = chunk["metadata"]
 
             context += f"""
 Source: {metadata['filename']}
-Chunk number: {metadata['chunk_index']}
+Page: {metadata['page_number']}
 
 Content:
 {chunk['content']}
@@ -398,17 +425,7 @@ Content:
 -------------------------
 """
 
-        print("\n========== RETRIEVED CONTEXT ==========")
-
-        for index, chunk in enumerate(retrieved_chunks):
-            print(f"\nChunk {index + 1}:")
-            print(chunk["content"])
-
-        print("\n=======================================")
-
         # Step 4: Create the RAG prompt.
-        # The LLM receives only the retrieved document context.
-
         prompt = f"""
 You are an enterprise document assistant.
 
@@ -434,25 +451,12 @@ ANSWER:
 """
 
         # Step 5: Send the retrieved context to Ollama.
-        response = requests.post(
-            "http://localhost:11434/api/generate",
-            json={
-                "model": "llama3.2:1b",
-                "prompt": prompt,
-                "stream": False,
-                "options": {
-                    "temperature": 0,
-                    "num_predict": 180
-                }
-            },
-            timeout=120
+        answer = ollama_client.generate(
+            prompt,
+            options={"temperature": 0, "num_predict": 180}
         )
 
-        response.raise_for_status()
-
-        answer = response.json()["response"].strip()
-
-        # Step 7: Prepare source information.
+        # Step 6: Prepare source information.
         sources = [
             {
                 "filename": chunk["metadata"]["filename"],
@@ -463,7 +467,6 @@ ANSWER:
             for chunk in retrieved_chunks
         ]
 
-        # Step 8: Return the final response.
         return {
             "document_id": request.document_id,
             "question": request.question,
@@ -475,23 +478,8 @@ ANSWER:
     except HTTPException:
         raise
 
-    except requests.exceptions.Timeout:
-        raise HTTPException(
-            status_code=504,
-            detail="LLM or embedding request timed out"
-        )
-
-    except requests.exceptions.ConnectionError:
-        raise HTTPException(
-            status_code=503,
-            detail="Unable to connect to Ollama. Make sure Ollama is running."
-        )
-
-    except requests.exceptions.RequestException:
-        raise HTTPException(
-            status_code=502,
-            detail="Error communicating with Ollama"
-        )
+    except requests.exceptions.RequestException as error:
+        raise _ollama_error(error)
 
     except Exception as error:
         print("Question answering error:", error)
@@ -500,3 +488,58 @@ ANSWER:
             status_code=500,
             detail="Unable to answer the question"
         )
+
+
+# ---------------------------------------------------------
+# 6. DOCUMENT AGENT ENDPOINTS (agentic AI)
+# ---------------------------------------------------------
+
+@app.post("/agent/chat")
+def agent_chat(request: ChatRequest):
+
+    _get_document_or_404(request.document_id)
+
+    if request.session_id:
+        session = _get_session_or_404(request.session_id)
+        if session["document_id"] != request.document_id:
+            raise HTTPException(
+                status_code=400,
+                detail="This chat session belongs to a different document"
+            )
+    else:
+        session = sessions.create_session(request.document_id)
+
+    try:
+        return DocumentAgent().run(session, request.message, auto_apply=request.auto_apply)
+
+    except requests.exceptions.RequestException as error:
+        raise _ollama_error(error)
+
+
+@app.get("/agent/sessions/{session_id}")
+def get_session(session_id: str):
+
+    return _get_session_or_404(session_id)
+
+
+@app.post("/agent/sessions/{session_id}/edits/apply")
+def apply_pending_edits(session_id: str, selection: EditSelection = EditSelection()):
+
+    session = _get_session_or_404(session_id)
+
+    try:
+        result = agent_edits.apply_edits(session, selection.edit_ids)
+    except document_store.EditError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+
+    sessions.save_session(session)
+    return result
+
+
+@app.post("/agent/sessions/{session_id}/edits/discard")
+def discard_pending_edits(session_id: str, selection: EditSelection = EditSelection()):
+
+    session = _get_session_or_404(session_id)
+    discarded = agent_edits.discard_edits(session, selection.edit_ids)
+    sessions.save_session(session)
+    return {"discarded": [edit["edit_id"] for edit in discarded]}

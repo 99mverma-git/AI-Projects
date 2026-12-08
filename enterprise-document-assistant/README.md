@@ -5,6 +5,8 @@ An AI-powered document question-answering application built using Python, FastAP
 
 The application allows users to upload PDF documents and ask natural-language questions. It uses Retrieval-Augmented Generation (RAG) to retrieve relevant document content and generate context-based answers with source page references.
 
+It also includes a **document agent** (agentic AI): a tool-calling LLM that holds a multi-turn conversation about a document, decides on its own when to search or read pages, and edits the document when asked, with the user confirming every change. Everything runs locally on Ollama.
+
 ## Features
 
 - Upload PDF documents through REST APIs.
@@ -17,6 +19,11 @@ The application allows users to upload PDF documents and ask natural-language qu
 - Filter retrieval by document ID.
 - Return source filename, page number, and chunk information.
 - Persistent vector storage using ChromaDB.
+- Persistent document registry: documents survive restarts.
+- Document agent with tool calling, multi-turn chat history and source citations.
+- Agent edits with a propose -> confirm -> apply workflow.
+- Versioned edits (the original PDF is never changed) with re-indexing of edited pages.
+- Export any version to Markdown or DOCX.
 
 ## Architecture
 
@@ -52,12 +59,72 @@ LLM Answer Generation
     v
 Answer with Source References
 
+## Document Agent
+
+The `/ask` endpoint is a fixed pipeline: retrieve, then answer. The agent at
+`/agent/chat` instead runs a reason -> act -> observe loop:
+
+    User message
+        |
+        v
+    LLM with tool schemas  --(no tool needed)-->  Final answer
+        ^          |
+        |     calls a tool
+        |          v
+        +--- tool result (search / read / edit)
+
+Tools available to the agent:
+
+| Tool | What it does |
+|------|--------------|
+| get_document_info | Filename, page count, current version, pending edits |
+| search_document | Semantic search (ChromaDB) returning passages with page numbers |
+| read_pages | Full current text of a page range |
+| propose_edit | Validates a text replacement and stores it as a pending edit |
+| apply_edits | Applies pending edits as a new version and re-indexes changed pages |
+| discard_edits | Drops pending edits the user does not want |
+
+Design choices:
+
+- **Human in the loop.** The agent proposes edits and asks for confirmation.
+  You can confirm in chat ("yes, apply it") or call the apply/discard
+  endpoints directly. Set `auto_apply: true` on a chat request to skip
+  confirmation.
+- **Versioning.** Edits change the extracted text, never the PDF. Each apply
+  creates a new version, and every version can be exported.
+- **Self-correction.** Tool errors (text not found, ambiguous match, bad page)
+  are returned to the model so it can retry.
+- **Small-model friendly.** Whitespace-tolerant text matching, argument
+  coercion, and a fallback for models that write tool calls as JSON text.
+
+### Example conversation
+
+    POST /agent/chat
+    {"document_id": "...", "message": "How many days of annual leave do employees get?"}
+
+    -> {"session_id": "abc", "answer": "Employees get 20 days of annual leave (page 1).",
+        "steps": [{"tool": "search_document", ...}], "sources": [...], ...}
+
+    POST /agent/chat
+    {"document_id": "...", "session_id": "abc", "message": "Change it to 25 days"}
+
+    -> {"answer": "I propose e1 on page 1: '20 days' -> '25 days'. Shall I apply it?",
+        "pending_edits": [{"edit_id": "e1", ...}], ...}
+
+    POST /agent/chat
+    {"document_id": "...", "session_id": "abc", "message": "yes"}
+
+    -> {"answer": "Applied. The document is now at version 1.", "current_version": 1, ...}
+
+    GET /documents/{document_id}/export?format=docx
+
 ## Technology Stack
 
 - Python 3.13
 - FastAPI
 - Ollama
-- Llama 3.2 (1B) - LLM
+- Llama 3.2 (1B) - LLM for the simple /ask endpoint
+- Qwen 2.5 (7B, configurable) - tool-calling LLM for the agent
 - Nomic Embed Text - Embedding Model
 - ChromaDB
 - PyMuPDF
@@ -67,16 +134,25 @@ Answer with Source References
 
 enterprise-document-assistant/
 |
-|-- main.py
+|-- main.py                FastAPI endpoints
+|-- config.py              Settings (models, paths) from environment variables
+|-- ollama_client.py       Ollama embed / generate / chat calls
+|-- vector_store.py        Shared ChromaDB collection
+|-- indexing.py            Page -> chunks -> embeddings -> ChromaDB
+|-- semantic_retrieval.py  Semantic search within one document
+|-- document_store.py      Persistent documents, versions and text edits
+|-- exporter.py            Markdown / DOCX export
 |-- chunking.py
-|-- semantic_retrieval.py
-|-- retrieval.py
-|-- requirements.txt
-|-- README.md
-|-- .gitignore
-|-- uploads/
-|-- chroma_db/
-|-- test_*.py
+|-- retrieval.py           Keyword retrieval (early experiment)
+|-- agent/
+|   |-- document_agent.py  Tool-calling agent loop
+|   |-- tools.py           Tool schemas and implementations
+|   |-- prompts.py         System prompt
+|   |-- edits.py           Propose / apply / discard edits
+|   |-- sessions.py        Chat history and pending edits
+|-- tests/                 Automated pytest suite (no Ollama needed)
+|-- test_*.py              Manual experiment scripts (need Ollama)
+|-- uploads/  documents/  sessions/  chroma_db/   (created at runtime)
 
 ## Prerequisites
 
@@ -88,6 +164,16 @@ Pull the required Ollama models:
 
     ollama pull llama3.2:1b
     ollama pull nomic-embed-text
+    ollama pull qwen2.5:7b
+
+The agent needs a model that supports tool calling. `qwen2.5:7b` is the
+default; on a smaller machine try `qwen2.5:3b` or `llama3.2:3b`, or use
+`llama3.1:8b` / `qwen3:8b`. Choose it with an environment variable:
+
+    AGENT_MODEL=qwen2.5:3b uvicorn main:app --reload
+
+Other settings (`OLLAMA_URL`, `EMBED_MODEL`, `LLM_MODEL`, `AGENT_MAX_STEPS`,
+`DATA_DIR`) are documented in `config.py`.
 
 ## Installation
 
@@ -126,8 +212,15 @@ Open Swagger UI:
 |--------|----------|-------------|
 | GET | / | Application welcome endpoint |
 | POST | /upload | Upload and process a PDF |
-| GET | /documents/{document_id} | Retrieve document information |
-| POST | /ask | Ask questions about an uploaded document |
+| GET | /documents | List uploaded documents |
+| GET | /documents/{document_id} | Document text (latest, or `?version=N`) |
+| GET | /documents/{document_id}/versions | Version history with applied edits |
+| GET | /documents/{document_id}/export | Download as `?format=md` or `docx` (optional `version`) |
+| POST | /ask | Single-shot RAG question answering |
+| POST | /agent/chat | Chat with the document agent (Q&A and edits) |
+| GET | /agent/sessions/{session_id} | Conversation history and pending edits |
+| POST | /agent/sessions/{session_id}/edits/apply | Apply pending edits (all or `edit_ids`) |
+| POST | /agent/sessions/{session_id}/edits/discard | Discard pending edits |
 
 ## Example Question
 
@@ -151,12 +244,21 @@ The API returns an answer along with retrieved chunk information and source page
 9. The LLM generates an answer based on the retrieved content.
 10. The API returns the answer and source references.
 
+## Running the Tests
+
+The automated suite fakes Ollama (deterministic embeddings and a scripted
+chat model), so it runs anywhere:
+
+    pytest
+
 ## Future Enhancements
 
 - Support for DOCX and additional document formats.
 - Improved answer evaluation and relevance filtering.
 - Authentication and user-level document access.
 - Frontend interface for document upload and chat.
+- Streaming agent responses.
+- Write edits back into DOCX/PDF layout instead of plain text exports.
 - Automated RAG evaluation.
 
 ## Author
