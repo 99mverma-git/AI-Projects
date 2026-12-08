@@ -10,7 +10,7 @@ import re
 import sys
 from pathlib import Path
 
-import fitz
+import pymupdf as fitz
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -43,12 +43,18 @@ def isolated_storage(tmp_path, monkeypatch):
     config.UPLOAD_DIR.mkdir(parents=True)
     vector_store.reset()
 
+    # Never download models or call an LLM for rewriting in tests.
+    from rag import reranker
+    reranker.set_reranker(reranker.NoReranker())
+    monkeypatch.setattr(config, "QUERY_REWRITE", False)
+
     monkeypatch.setattr(
         ollama_client, "generate_embeddings",
         lambda texts: [fake_embedding(t) for t in texts],
     )
     yield
     vector_store.reset()
+    reranker.set_reranker(None)
 
 
 PAGES = [

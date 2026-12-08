@@ -65,6 +65,13 @@ HOW THE APPLICATION WORKS (END-TO-END):
     pages are re-indexed. The original PDF is never changed.
     Any version can be exported to Markdown or DOCX.
 
+13. ADVANCED RAG (rag/ package):
+    Upload PDF, DOCX, CSV, TXT, MD, HTML or a web URL.
+    Structure-aware chunking, hybrid search (vectors + BM25
+    with Reciprocal Rank Fusion), cross-encoder reranking,
+    LLM query rewriting, metadata filters, multi-document
+    search and numbered citations. See rag/__init__.py.
+
 =========================================================
 TECHNOLOGIES USED:
 =========================================================
@@ -115,7 +122,6 @@ from pathlib import Path
 from typing import List, Literal, Optional
 import uuid
 
-import fitz
 import requests
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response
@@ -129,8 +135,12 @@ import ollama_client
 from agent import DocumentAgent
 from agent import edits as agent_edits
 from agent import sessions
+from indexing import delete_document as delete_document_chunks
 from indexing import index_pages
-from semantic_retrieval import retrieve_semantic_chunks
+from rag import citations as rag_citations
+from rag import loaders, retriever
+from rag.filters import SearchFilters
+from rag.reranker import get_reranker
 
 
 # ---------------------------------------------------------
@@ -141,18 +151,69 @@ app = FastAPI(
     title="Enterprise Document Assistant",
     description="RAG question answering and an agent that can answer "
                 "questions about and edit PDF documents",
-    version="3.0.0"
+    version="4.0.0"
 )
 
 
-class AskRequest(BaseModel):
-    document_id: str
-    question: str
+class FilterFields(BaseModel):
+    """Metadata filters shared by /ask and /search."""
+
+    document_id: Optional[str] = Field(
+        default=None, description="Search one document (kept for compatibility)."
+    )
+    document_ids: Optional[List[str]] = Field(
+        default=None, description="Search several documents. Omit both to search all."
+    )
+    source_types: Optional[List[str]] = Field(
+        default=None, description="e.g. [\"pdf\", \"docx\", \"web\"]"
+    )
+    page_from: Optional[int] = Field(default=None, ge=1)
+    page_to: Optional[int] = Field(default=None, ge=1)
+    section: Optional[str] = Field(
+        default=None, description="Only chunks whose section heading contains this text."
+    )
+
+    def filters(self):
+        ids = list(self.document_ids or [])
+        if self.document_id and self.document_id not in ids:
+            ids.append(self.document_id)
+        return SearchFilters(
+            document_ids=ids,
+            source_types=[t.lower() for t in (self.source_types or [])],
+            page_from=self.page_from,
+            page_to=self.page_to,
+            section=self.section or None,
+        )
+
+
+class AskRequest(FilterFields):
+    question: str = Field(min_length=1)
+    top_k: int = Field(default=4, ge=1, le=10)
+    rewrite: Optional[bool] = Field(
+        default=None, description="LLM query rewriting. Default: QUERY_REWRITE setting."
+    )
+    rerank: bool = True
+
+
+class SearchRequest(FilterFields):
+    query: str = Field(min_length=1)
+    top_k: int = Field(default=5, ge=1, le=20)
+    rewrite: bool = False
+    rerank: bool = True
+    mode: Literal["hybrid", "vector", "keyword"] = "hybrid"
+
+
+class UrlRequest(BaseModel):
+    url: str = Field(min_length=8)
 
 
 class ChatRequest(BaseModel):
     document_id: str
     message: str = Field(min_length=1)
+    library_search: bool = Field(
+        default=False,
+        description="Let the agent also search every other document in the library."
+    )
     session_id: Optional[str] = Field(
         default=None,
         description="Omit to start a new conversation."
@@ -226,78 +287,100 @@ def status():
             "embeddings": config.EMBED_MODEL,
             "ask": config.LLM_MODEL,
             "agent": config.AGENT_MODEL,
-        }
+        },
+        "rag": {
+            "retrieval": "hybrid (vector + BM25, RRF fusion)",
+            "reranker": get_reranker().name,
+            "query_rewrite": config.QUERY_REWRITE,
+            "chunk_size": config.CHUNK_SIZE,
+            "chunk_overlap": config.CHUNK_OVERLAP,
+            "formats": sorted(loaders.SUPPORTED_EXTENSIONS),
+        },
     }
 
 
 # ---------------------------------------------------------
-# 3. PDF UPLOAD AND RAG INDEXING
+# 3. INGESTION: FILE UPLOAD, WEB PAGES, RAG INDEXING
 # ---------------------------------------------------------
 
-@app.post("/upload")
-async def upload_pdf(file: UploadFile = File(...)):
+def _ingest(loaded, filename, raw_bytes=None, extension=""):
+    """Index a loaded document, then save the file and register it."""
 
-    document = None
+    document_id = str(uuid.uuid4())
+
+    # Chunk, embed and store every page in ChromaDB.
+    # Done before saving anything so a failure leaves no half-registered document.
+    total_chunks = index_pages(
+        document_id, filename, loaded.pages,
+        source_type=loaded.source_type, unit=loaded.unit,
+    )
+
+    if total_chunks == 0:
+        raise HTTPException(status_code=400, detail="No text chunks could be generated")
+
+    # Save the original file (never modified afterwards).
+    file_path = ""
+    if raw_bytes is not None:
+        file_path = config.UPLOAD_DIR / f"{document_id}{extension}"
+        file_path.write_bytes(raw_bytes)
+
+    extra = {k: v for k, v in loaded.info.items() if k in ("url", "format", "ocr_pages", "rows")}
+    if loaded.title:
+        extra["title"] = loaded.title
+
+    meta = document_store.create_document(
+        document_id, filename, file_path, loaded.pages,
+        source_type=loaded.source_type, unit=loaded.unit, extra=extra,
+    )
+
+    return {
+        "message": "Document ingested and indexed successfully",
+        "document_id": document_id,
+        "filename": filename,
+        "source_type": loaded.source_type,
+        "unit": loaded.unit,
+        "total_pages": len(loaded.pages),
+        "total_chunks": total_chunks,
+        "ocr_pages": loaded.info.get("ocr_pages", []),
+        "stored_in_vector_database": True,
+        "document": meta,
+    }
+
+
+@app.post("/upload")
+async def upload_file(file: UploadFile = File(...)):
+    """Upload a PDF, DOCX, TXT, MD, CSV or HTML file."""
 
     try:
-
-        # Validate file extension.
-        if not file.filename or not file.filename.lower().endswith(".pdf"):
+        if not loaders.source_type_for(file.filename):
+            allowed = ", ".join(sorted(loaders.SUPPORTED_EXTENSIONS))
             raise HTTPException(
                 status_code=400,
-                detail="Only PDF files are allowed"
+                detail=f"Unsupported file type. Allowed: {allowed}"
             )
 
         contents = await file.read()
 
         if not contents:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty")
+
+        if len(contents) > config.MAX_UPLOAD_MB * 1024 * 1024:
             raise HTTPException(
-                status_code=400,
-                detail="Uploaded file is empty"
+                status_code=413,
+                detail=f"File is larger than {config.MAX_UPLOAD_MB} MB"
             )
 
-        # Extract text page by page.
-        document = fitz.open(stream=contents, filetype="pdf")
-        pages = [page.get_text() for page in document]
-        document.close()
-        document = None
+        # Extract text page by page (or section by section).
+        loaded = loaders.load_bytes(file.filename, contents)
+        extension = Path(file.filename).suffix.lower()
 
-        if not "".join(pages).strip():
-            raise HTTPException(
-                status_code=400,
-                detail="No extractable text found in PDF"
-            )
-
-        document_id = str(uuid.uuid4())
-
-        # Chunk, embed and store every page in ChromaDB.
-        # Done before saving anything so a failure leaves no half-registered document.
-        total_chunks = index_pages(document_id, file.filename, pages)
-
-        if total_chunks == 0:
-            raise HTTPException(
-                status_code=400,
-                detail="No text chunks could be generated"
-            )
-
-        # Save the original PDF (never modified afterwards).
-        file_path = config.UPLOAD_DIR / f"{document_id}.pdf"
-        file_path.write_bytes(contents)
-
-        # Register the document and its original text (version 0).
-        document_store.create_document(document_id, file.filename, file_path, pages)
-
-        return {
-            "message": "Document uploaded and indexed successfully",
-            "document_id": document_id,
-            "filename": file.filename,
-            "total_pages": len(pages),
-            "total_chunks": total_chunks,
-            "stored_in_vector_database": True
-        }
+        return _ingest(loaded, file.filename, contents, extension)
 
     except HTTPException:
         raise
+
+    except loaders.LoaderError as error:
+        raise HTTPException(status_code=400, detail=str(error))
 
     except requests.exceptions.RequestException:
         raise HTTPException(
@@ -310,15 +393,31 @@ async def upload_pdf(file: UploadFile = File(...)):
 
         raise HTTPException(
             status_code=500,
-            detail="Unable to process and index PDF"
+            detail="Unable to process and index the file"
         )
 
     finally:
-
-        if document is not None:
-            document.close()
-
         await file.close()
+
+
+@app.post("/ingest/url")
+def ingest_url(request: UrlRequest):
+    """Download a web page (or a PDF/CSV/text link) and index it."""
+
+    try:
+        loaded = loaders.load_url(request.url.strip())
+    except loaders.LoaderError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+
+    filename = loaders.filename_for_url(request.url, loaded.title)
+
+    try:
+        return _ingest(loaded, filename)
+    except requests.exceptions.RequestException:
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to generate embeddings. Check whether Ollama is running."
+        )
 
 
 # ---------------------------------------------------------
@@ -349,6 +448,15 @@ def get_document(document_id: str, version: Optional[int] = None):
         "version": meta["current_version"] if version is None else version,
         "extracted_text": "\n".join(pages)
     }
+
+
+@app.delete("/documents/{document_id}")
+def delete_document(document_id: str):
+
+    _get_document_or_404(document_id)
+    delete_document_chunks(document_id)
+    meta = document_store.delete_document(document_id)
+    return {"deleted": document_id, "filename": meta["filename"]}
 
 
 @app.get("/documents/{document_id}/versions")
@@ -399,93 +507,125 @@ def export_document(
 
 
 # ---------------------------------------------------------
-# 5. RAG QUESTION-ANSWERING ENDPOINT (classic pipeline)
+# 5. SEARCH AND RAG QUESTION ANSWERING (advanced pipeline)
 # ---------------------------------------------------------
 
-@app.post("/ask")
-def ask_question(request: AskRequest):
+def _check_documents(filters):
+    for document_id in filters.document_ids:
+        _get_document_or_404(document_id)
+
+
+@app.post("/search")
+def search(request: SearchRequest):
+    """
+    Retrieval only (no LLM answer). Useful to see and compare
+    what hybrid, vector-only and keyword-only search return.
+    """
+
+    filters = request.filters()
+    _check_documents(filters)
 
     try:
-
-        # Step 1: Retrieve relevant chunks from the selected document.
-        retrieved_chunks = retrieve_semantic_chunks(
-            question=request.question,
-            document_id=request.document_id,
-            top_k=3
+        found = retriever.search(
+            request.query,
+            filters=filters,
+            top_k=request.top_k,
+            rewrite=request.rewrite,
+            rerank=request.rerank,
+            mode=request.mode,
         )
+    except requests.exceptions.RequestException as error:
+        raise _ollama_error(error)
 
-        # Step 2: Check whether any relevant chunks were found.
-        if not retrieved_chunks:
-            raise HTTPException(
-                status_code=404,
-                detail="No relevant information found in the document"
-            )
+    return {
+        "query": request.query,
+        "queries": found["queries"],
+        "results": rag_citations.build_citations(found["results"]),
+        "trace": found["trace"],
+    }
 
-        # Step 3: Prepare retrieved chunks as context for the LLM.
-        context = ""
 
-        for chunk in retrieved_chunks:
+ASK_PROMPT = """You are an enterprise document assistant.
 
-            metadata = chunk["metadata"]
+Answer the question using ONLY the numbered sources below.
 
-            context += f"""
-Source: {metadata['filename']}
-Page: {metadata['page_number']}
+RULES:
+1. After every fact, cite its source number in square brackets, like [1] or [2][3].
+2. Include every relevant item when the question asks for lists, steps or features.
+3. Use numbered points when there are multiple items.
+4. Do not add information that is not in the sources.
+5. If the sources do not contain the answer, reply exactly:
+   "Information not found in the documents."
 
-Content:
-{chunk['content']}
-
--------------------------
-"""
-
-        # Step 4: Create the RAG prompt.
-        prompt = f"""
-You are an enterprise document assistant.
-
-Answer the user's question using ONLY the provided context.
-
-IMPORTANT INSTRUCTIONS:
-1. Identify all relevant facts in the context before answering.
-2. Do not omit any important points that answer the question.
-3. If the question asks about improvements, features, benefits,
-   steps, or multiple items, include EVERY relevant item.
-4. Use numbered bullet points when explaining multiple items.
-5. Do not add information that is not present in the context.
-6. If the answer is not available in the context, say:
-   "Information not found in the document."
-
-CONTEXT:
+SOURCES:
 {context}
 
 QUESTION:
-{request.question}
+{question}
 
 ANSWER:
 """
 
-        # Step 5: Send the retrieved context to Ollama.
-        answer = ollama_client.generate(
-            prompt,
-            options={"temperature": 0, "num_predict": 180}
+
+@app.post("/ask")
+def ask_question(request: AskRequest):
+
+    filters = request.filters()
+    _check_documents(filters)
+    rewrite = config.QUERY_REWRITE if request.rewrite is None else request.rewrite
+
+    try:
+
+        # Steps 1-4: rewrite -> hybrid search -> fuse -> rerank.
+        found = retriever.search(
+            request.question,
+            filters=filters,
+            top_k=request.top_k,
+            rewrite=rewrite,
+            rerank=request.rerank,
+        )
+        results = found["results"]
+
+        if not results:
+            raise HTTPException(
+                status_code=404,
+                detail="No relevant information found in the documents"
+            )
+
+        # Step 5: Numbered context + citation instructions.
+        prompt = ASK_PROMPT.format(
+            context=rag_citations.build_context(results),
+            question=request.question,
         )
 
-        # Step 6: Prepare source information.
-        sources = [
-            {
-                "filename": chunk["metadata"]["filename"],
-                "page_number": chunk["metadata"]["page_number"],
-                "chunk_index": chunk["metadata"]["chunk_index"],
-                "distance": chunk["distance"]
-            }
-            for chunk in retrieved_chunks
-        ]
+        # Step 6: Generate the grounded answer.
+        answer = ollama_client.generate(
+            prompt,
+            options={"temperature": 0, "num_predict": 400}
+        )
+
+        citations = rag_citations.mark_used(
+            rag_citations.build_citations(results), answer
+        )
 
         return {
             "document_id": request.document_id,
             "question": request.question,
             "answer": answer,
-            "retrieved_chunks": len(retrieved_chunks),
-            "sources": sources
+            "retrieved_chunks": len(results),
+            "citations": citations,
+            # Kept for older clients.
+            "sources": [
+                {
+                    "filename": c["filename"],
+                    "page_number": c["page_number"],
+                    "chunk_index": c["chunk_index"],
+                    "section": c["section"],
+                }
+                for c in citations
+            ],
+            "queries": found["queries"],
+            "trace": found["trace"],
         }
 
     except HTTPException:
@@ -523,7 +663,11 @@ def agent_chat(request: ChatRequest):
         session = sessions.create_session(request.document_id)
 
     try:
-        return DocumentAgent().run(session, request.message, auto_apply=request.auto_apply)
+        return DocumentAgent().run(
+            session, request.message,
+            auto_apply=request.auto_apply,
+            library_search=request.library_search,
+        )
 
     except requests.exceptions.RequestException as error:
         raise _ollama_error(error)

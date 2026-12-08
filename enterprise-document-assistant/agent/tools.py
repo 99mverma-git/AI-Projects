@@ -13,7 +13,9 @@ model can read the problem and try again (self-correction).
 import json
 
 import document_store
-from semantic_retrieval import retrieve_semantic_chunks
+from rag import retriever
+from rag.citations import location
+from rag.filters import SearchFilters
 
 from . import edits
 
@@ -46,12 +48,16 @@ TOOL_SCHEMAS = [
     ),
     _schema(
         "search_document",
-        "Semantic search over the document. Returns the most relevant "
-        "passages with their page numbers. Use this to answer questions "
-        "and to find text before editing it.",
+        "Hybrid search (meaning + exact keywords) over the document. "
+        "Returns the most relevant passages with their page numbers and "
+        "section headings. Use this to answer questions and to find text "
+        "before editing it.",
         {
-            "query": {"type": "string", "description": "What to look for."},
+            "query": {"type": "string", "description": "What to look for. Use the words the document would use."},
             "top_k": {"type": "integer", "description": "Number of passages (1-8). Default 4."},
+            "page_from": {"type": "integer", "description": "Optional: only search from this page."},
+            "page_to": {"type": "integer", "description": "Optional: only search up to this page."},
+            "section": {"type": "string", "description": "Optional: only passages whose section heading contains this text."},
         },
         ["query"],
     ),
@@ -109,6 +115,24 @@ TOOL_SCHEMAS = [
 ]
 
 
+# Only offered when the user turns on "search all documents".
+LIBRARY_SCHEMA = _schema(
+    "search_library",
+    "Search ALL documents in the library, not just the current one. "
+    "Use it when the user asks to compare documents or the answer may "
+    "be in another document. Results include the filename.",
+    {
+        "query": {"type": "string", "description": "What to look for."},
+        "top_k": {"type": "integer", "description": "Number of passages (1-8). Default 5."},
+    },
+    ["query"],
+)
+
+
+def tool_schemas(library_search=False):
+    return TOOL_SCHEMAS + ([LIBRARY_SCHEMA] if library_search else [])
+
+
 # ---------------------------------------------------------
 # Argument helpers (small models sometimes send "2" for 2)
 # ---------------------------------------------------------
@@ -140,8 +164,9 @@ def _id_list(value):
 class ToolBox:
     """Executes tool calls for one chat session and records sources."""
 
-    def __init__(self, session):
+    def __init__(self, session, library_search=False):
         self.session = session
+        self.library_search = library_search
         self.document_id = session["document_id"]
         self.sources = []
         self.applied = []
@@ -149,7 +174,7 @@ class ToolBox:
     def run(self, name, arguments):
         handler = getattr(self, f"tool_{name}", None)
 
-        if handler is None:
+        if handler is None or (name == "search_library" and not self.library_search):
             result = {"error": f"Unknown tool '{name}'."}
         else:
             try:
@@ -170,24 +195,47 @@ class ToolBox:
             "pending_edits": list(self.session["pending_edits"].values()),
         }
 
-    def tool_search_document(self, query, top_k=4):
-        top_k = max(1, min(_int(top_k, "top_k", 4), 8))
-        chunks = retrieve_semantic_chunks(query, self.document_id, top_k=top_k)
+    def _search(self, query, top_k, filters, current_only):
+        found = retriever.search(str(query), filters=filters, top_k=top_k)
 
         results = []
-        for chunk in chunks:
-            meta = chunk["metadata"]
+        for result in found["results"]:
+            meta = result["metadata"]
             source = {
+                "document_id": meta["document_id"],
+                "filename": meta.get("filename"),
                 "page_number": meta["page_number"],
+                "unit": meta.get("unit", "page"),
+                "section": meta.get("section", ""),
                 "chunk_index": meta["chunk_index"],
-                "distance": round(chunk["distance"], 4),
             }
-            self.sources.append({"type": "search", **source})
-            results.append({**source, "text": chunk["content"]})
+            self.sources.append({"type": "search", **source, "scores": result["scores"]})
+            item = {
+                "page_number": meta["page_number"],
+                "section": meta.get("section", ""),
+                "text": result["text"],
+            }
+            if not current_only:
+                item = {"filename": meta.get("filename"), "location": location(meta), **item}
+            results.append(item)
 
         if not results:
-            return {"results": [], "note": "No matching passages found."}
+            return {"results": [], "note": "No matching passages found. Try other words."}
         return {"results": results}
+
+    def tool_search_document(self, query, top_k=4, page_from=None, page_to=None, section=None):
+        top_k = max(1, min(_int(top_k, "top_k", 4), 8))
+        filters = SearchFilters(
+            document_ids=[self.document_id],
+            page_from=_int(page_from, "page_from") if page_from not in (None, "") else None,
+            page_to=_int(page_to, "page_to") if page_to not in (None, "") else None,
+            section=str(section).strip() or None if section else None,
+        )
+        return self._search(query, top_k, filters, current_only=True)
+
+    def tool_search_library(self, query, top_k=5):
+        top_k = max(1, min(_int(top_k, "top_k", 5), 8))
+        return self._search(query, top_k, SearchFilters(), current_only=False)
 
     def tool_read_pages(self, start_page, end_page=None):
         pages = document_store.get_pages(self.document_id)
@@ -210,7 +258,11 @@ class ToolBox:
                 }
             output.append({"page_number": number, "text": text})
             used += len(text)
-            self.sources.append({"type": "read", "page_number": number})
+            self.sources.append({
+                "type": "read",
+                "document_id": self.document_id,
+                "page_number": number,
+            })
 
         return {"pages": output}
 

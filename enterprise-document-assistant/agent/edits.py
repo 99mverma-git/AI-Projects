@@ -85,6 +85,8 @@ def apply_edits(session, edit_ids=None):
         index_pages(
             document_id, meta["filename"], pages,
             page_numbers=changed_pages, version=version,
+            source_type=meta.get("source_type", "pdf"),
+            unit=meta.get("unit", "page"),
         )
         reindexed = True
     except Exception as error:
