@@ -1,76 +1,115 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Enterprise Document Assistant</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%237c5cff'/%3E%3Cstop offset='1' stop-color='%2300d4ff'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='9' fill='url(%23g)'/%3E%3Cpath d='M10 8h8l5 5v11H10z' fill='white' opacity='.92'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+  <!-- Animated background blobs (pure decoration) -->
+  <div class="bg" aria-hidden="true">
+    <span class="blob b1"></span><span class="blob b2"></span><span class="blob b3"></span>
+  </div>
+
   <header class="topbar">
-    <h1>Enterprise Document Assistant</h1>
-    <span id="status" class="status">Connecting...</span>
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M6 3h8l5 5v13H6z" fill="currentColor" opacity=".95"/><path d="M14 3v5h5" fill="none" stroke="#0b0d1a" stroke-width="1.4" opacity=".35"/><circle cx="11" cy="14" r="3" fill="none" stroke="#0b0d1a" stroke-width="1.6"/><path d="M13.2 16.2 15.5 18.5" stroke="#0b0d1a" stroke-width="1.6" stroke-linecap="round"/></svg>
+      </div>
+      <div>
+        <h1>Enterprise Document Assistant</h1>
+        <p class="tagline">Ask, cite and edit your PDFs with a local AI agent</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="status" class="status"><span class="dot"></span><span id="status-text">Connecting...</span></span>
+      <button id="theme-btn" class="icon-btn" title="Switch light / dark theme" aria-label="Switch theme">
+        <svg class="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.5" fill="currentColor"/><g stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></g></svg>
+        <svg class="moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" fill="currentColor"/></svg>
+      </button>
+    </div>
   </header>
 
   <div class="layout">
     <!-- LEFT: upload, documents, versions -->
-    <aside class="sidebar">
+    <aside class="sidebar glass">
       <section class="panel">
-        <h2>Upload a PDF</h2>
+        <h2><span class="num">01</span> Upload a PDF</h2>
         <form id="upload-form">
-          <input id="file-input" type="file" accept="application/pdf,.pdf" required>
-          <button type="submit" id="upload-btn">Upload and index</button>
+          <label id="dropzone" class="dropzone" for="file-input">
+            <input id="file-input" type="file" accept="application/pdf,.pdf">
+            <svg viewBox="0 0 24 24" class="dz-icon" aria-hidden="true"><path d="M12 16V4m0 0-4.5 4.5M12 4l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+            <span class="dz-title">Drop a PDF here</span>
+            <span class="dz-sub">or click to browse</span>
+            <span class="dz-progress" aria-hidden="true"></span>
+          </label>
         </form>
         <p id="upload-msg" class="hint"></p>
       </section>
 
       <section class="panel">
-        <h2>Documents</h2>
-        <ul id="doc-list" class="list"></ul>
+        <h2><span class="num">02</span> Your documents <span id="doc-count" class="count"></span></h2>
+        <ul id="doc-list" class="doc-list"></ul>
         <p id="doc-empty" class="hint">No documents yet. Upload a PDF to start.</p>
       </section>
 
       <section class="panel" id="versions-panel" hidden>
-        <h2>Versions</h2>
-        <ul id="version-list" class="list"></ul>
+        <h2><span class="num">03</span> Version history</h2>
+        <ol id="version-list" class="timeline"></ol>
       </section>
     </aside>
 
     <!-- RIGHT: chat with the agent -->
-    <main class="chat">
+    <main class="chat glass">
       <div class="chat-header">
-        <div>
-          <strong id="doc-title">No document selected</strong>
-          <span id="doc-meta" class="hint"></span>
+        <div class="doc-heading">
+          <div class="doc-icon" aria-hidden="true">PDF</div>
+          <div>
+            <strong id="doc-title">No document selected</strong>
+            <div id="doc-meta" class="hint"></div>
+          </div>
         </div>
-        <button id="new-chat-btn" class="secondary" disabled>New chat</button>
+        <button id="new-chat-btn" class="ghost" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          New chat
+        </button>
       </div>
 
       <div id="messages" class="messages">
-        <div class="empty-chat">
-          Pick a document on the left, then ask a question or ask for an edit,
-          for example <em>"How many days of annual leave do employees get?"</em> or
-          <em>"Change 20 days to 25 days"</em>.
+        <div class="welcome">
+          <div class="orb big" aria-hidden="true"></div>
+          <h3>Hi! I'm your document agent.</h3>
+          <p>Upload or pick a PDF on the left. I can answer questions with page citations,
+             and propose edits that you approve before anything changes.</p>
         </div>
       </div>
 
       <div id="pending" class="pending" hidden>
         <div class="pending-header">
-          <strong>Proposed edits</strong>
-          <span>
-            <button id="apply-all-btn">Apply all</button>
-            <button id="reject-all-btn" class="secondary">Reject all</button>
+          <div><span class="spark" aria-hidden="true">✦</span> <strong>Proposed edits</strong> <span class="hint">Nothing changes until you apply.</span></div>
+          <span class="pending-actions">
+            <button id="apply-all-btn" class="primary small">Apply all</button>
+            <button id="reject-all-btn" class="ghost small">Reject all</button>
           </span>
         </div>
-        <div id="pending-list"></div>
+        <div id="pending-list" class="pending-list"></div>
       </div>
 
+      <div id="suggestions" class="suggestions" hidden></div>
+
       <form id="chat-form" class="composer">
-        <textarea id="chat-input" rows="2" placeholder="Ask about the document or request an edit... (Enter to send, Shift+Enter for a new line)" disabled></textarea>
-        <button type="submit" id="send-btn" disabled>Send</button>
+        <textarea id="chat-input" rows="1" placeholder="Ask about the document or request an edit..." disabled></textarea>
+        <button type="submit" id="send-btn" class="send" disabled aria-label="Send">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12 20 4l-6 16-2.5-6.5z" fill="currentColor"/></svg>
+        </button>
       </form>
+      <div class="composer-hint">Enter to send · Shift+Enter for a new line · runs on your local Ollama</div>
     </main>
   </div>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
 
   <script src="/static/app.js"></script>
 </body>
