@@ -21,3 +21,8 @@ chroma_db/
 # IDE and OS
 .vscode/
 .DS_Store
+
+# Agent data
+documents/
+sessions/
+.pytest_cache/

@@ -1,6 +1,9 @@
-
 fastapi[standard]
 python-multipart
 pymupdf
 requests
 chromadb
+python-docx
+
+# Tests
+pytest
