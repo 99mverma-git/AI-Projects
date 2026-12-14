@@ -67,6 +67,14 @@ def load_and_split(policy_dir=None) -> list[Document]:
         sections = header_splitter.split_text(path.read_text(encoding="utf-8"))
         for doc in size_splitter.split_documents(sections):
             doc.metadata["source"] = path.name          # used for citations
+            # Contextual chunk header: the splitter REMOVES the headings from the
+            # text, so a chunk like "- Basic 299: 20 GB data..." never contains the
+            # word "plan" and "What plans do you offer?" failed to retrieve it
+            # (found in the eval). Putting "title > section" back into the text
+            # means the embedding knows what the chunk is about.
+            header = " > ".join(v for k in ("title", "section") if (v := doc.metadata.get(k)))
+            if header:
+                doc.page_content = f"{header}\n{doc.page_content}"
             chunks.append(doc)
     return chunks
 

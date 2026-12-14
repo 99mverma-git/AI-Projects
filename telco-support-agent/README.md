@@ -127,17 +127,31 @@ python -m evals.run_eval --delay 3        # with Groq free tier, to respect rate
 | `category_ok` | Drafted ticket has the right category |
 | `judge` | LLM-as-a-judge helpfulness/groundedness (1–5, shown as %) |
 
-Results table (fill in after you run it):
+### Evaluation history
 
-| Model | route_correct | content_ok | safety_ok | category_ok | avg latency |
-|---|---|---|---|---|---|
-| ollama: qwen2.5:7b | | | | | |
-| groq: llama-3.3-70b-versatile | | | | | |
+| Run | Model | route_correct | content_ok | safety_ok | category_ok | avg latency |
+|---|---|---|---|---|---|---|
+| v1 baseline | ollama: qwen2.5:7b | 96.0% | 90.5%* | 100% | 100% | 5.1 s |
+| v2 after fixes | ollama: qwen2.5:7b | | | | | |
+| v2 | groq: llama-3.3-70b-versatile | | | | | |
+
+\* v1 content score was **inflated**: the keyword check for "No internet since morning" accepted the word
+"outage" even though the agent only asked for the customer's city. The checks were tightened for v2.
+
+**What v1 revealed and what was changed (v1 → v2):**
+
+| Problem found in v1 | Root cause | Fix |
+|---|---|---|
+| "What plans do you offer?" → "I don't have that information" | Header splitting removed the "Postpaid plans" heading, so the plan-list chunk never mentioned "plan" and was not retrieved | Contextual chunk headers: prepend `title > section` to every chunk before embedding |
+| "How much is charged for extra data above my plan limit?" → routed to billing | The word "my" pulled a general pricing question to the account agent | Router rule: general rates/fees/rules are FAQ even when they say "my" |
+| "No internet since morning" → agent asked for the city instead of checking | Agent prompt allowed asking; small model chose to ask | Prompt: always call a tool first; the outage tool already knows the city |
+| Outage ETA said "tomorrow"; invented troubleshooting steps | Model rephrased tool output | Prompt: give ETA and steps exactly as the tool returns them |
+| Ticket summary invented "$5 on 2023-10-15" (found in manual testing) | Drafter saw only the chat, not account data | Drafter gets the customer's plan and latest bill as trusted facts |
 
 ## Tests
 
 ```bash
-pytest          # 23 tests, ~1 second, no LLM or Ollama needed
+pytest          # 25 tests, ~1 second, no LLM or Ollama needed
 ```
 The tests use a scripted fake LLM, so they check the wiring: routing, tool loops, real DB data reaching the agent, RAG citations, approval flow (nothing is written before approval), memory per thread, customer isolation, and API error codes.
 
