@@ -30,10 +30,10 @@ import ollama_client
 
 from . import sessions
 from .prompts import build_system_prompt
-from .tools import TOOL_SCHEMAS, ToolBox, to_message_content
+from .tools import ToolBox, to_message_content, tool_schemas
 
 
-TOOL_NAMES = {t["function"]["name"] for t in TOOL_SCHEMAS}
+TOOL_NAMES = {t["function"]["name"] for t in tool_schemas(library_search=True)}
 
 
 def _parse_arguments(arguments):
@@ -90,14 +90,17 @@ class DocumentAgent:
         # chat_fn is injectable so tests can run without Ollama.
         self.chat_fn = chat_fn or ollama_client.chat
 
-    def run(self, session, user_message, auto_apply=False):
+    def run(self, session, user_message, auto_apply=False, library_search=False):
         meta = document_store.get_document(session["document_id"])
-        toolbox = ToolBox(session)
+        toolbox = ToolBox(session, library_search=library_search)
+        schemas = tool_schemas(library_search)
 
         messages = [
             {
                 "role": "system",
-                "content": build_system_prompt(meta, session["pending_edits"], auto_apply),
+                "content": build_system_prompt(
+                    meta, session["pending_edits"], auto_apply, library_search
+                ),
             },
             *sessions.history_messages(session),
             {"role": "user", "content": user_message},
@@ -107,7 +110,7 @@ class DocumentAgent:
         answer = None
 
         for _ in range(self.max_steps):
-            reply = self.chat_fn(messages, tools=TOOL_SCHEMAS, model=self.model)
+            reply = self.chat_fn(messages, tools=schemas, model=self.model)
             calls = _extract_tool_calls(reply)
 
             if not calls:
@@ -177,7 +180,10 @@ class DocumentAgent:
 def _unique_sources(sources):
     seen, unique = set(), []
     for source in sources:
-        key = (source["type"], source["page_number"], source.get("chunk_index"))
+        key = (
+            source["type"], source.get("document_id"),
+            source["page_number"], source.get("chunk_index"),
+        )
         if key not in seen:
             seen.add(key)
             unique.append(source)

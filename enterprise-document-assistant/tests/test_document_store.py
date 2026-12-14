@@ -3,8 +3,9 @@ import pytest
 import config
 import document_store
 from document_store import EditError, apply_edit_to_pages
-from indexing import index_pages
-from tests.conftest import PAGES
+from chunking import split_text
+from tests.conftest import PAGES, fake_embedding
+from vector_store import get_collection
 
 
 def test_exact_replacement():
@@ -50,7 +51,17 @@ def test_legacy_document_restored_from_chroma():
 
     long_page = " ".join(f"word{i}" for i in range(400))  # spans several chunks
     pages = [long_page, "", "short last page"]
-    index_pages("legacy-doc", "old.pdf", pages)
+
+    # Store chunks exactly like the old (pre-v4) fixed-size indexer did.
+    ids, docs, metas = [], [], []
+    for number, page in enumerate(pages, start=1):
+        for i, chunk in enumerate(split_text(page, 500, 100)):
+            ids.append(f"legacy-doc_p{number}_c{i}")
+            docs.append(chunk)
+            metas.append({"document_id": "legacy-doc", "filename": "old.pdf",
+                          "chunk_index": i, "page_number": number, "total_pages": 3})
+    get_collection().upsert(ids=ids, documents=docs, metadatas=metas,
+                            embeddings=[fake_embedding(d) for d in docs])
 
     meta = document_store.get_document("legacy-doc")
 

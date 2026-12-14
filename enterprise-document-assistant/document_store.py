@@ -64,22 +64,35 @@ def _version_path(document_id, version):
 # CREATE / READ
 # ---------------------------------------------------------
 
-def create_document(document_id, filename, file_path, pages):
-    """Register a new document. `pages` is a list of page texts."""
+SOURCE_LABELS = {
+    "pdf": "PDF", "docx": "Word document", "txt": "text file", "md": "Markdown file",
+    "csv": "CSV file", "html": "HTML file", "web": "web page",
+}
+
+
+def create_document(document_id, filename, file_path, pages,
+                    source_type="pdf", unit="page", extra=None):
+    """
+    Register a new document. `pages` is a list of page texts
+    (real pages for PDFs, ~3000-character sections otherwise).
+    """
 
     meta = {
         "document_id": document_id,
         "filename": filename,
         "file_path": str(file_path),
+        "source_type": source_type,
+        "unit": unit,
         "total_pages": len(pages),
         "current_version": 0,
         "created_at": _now(),
+        **(extra or {}),
     }
 
     _write_json(_version_path(document_id, 0), {
         "version": 0,
         "created_at": meta["created_at"],
-        "summary": "Original text extracted from PDF",
+        "summary": f"Original text extracted from {SOURCE_LABELS.get(source_type, source_type)}",
         "edits": [],
         "pages": pages,
     })
@@ -98,6 +111,27 @@ def get_document(document_id):
             raise DocumentNotFound(document_id)
 
     return _read_json(path)
+
+
+def delete_document(document_id):
+    """Delete a document's text, versions and metadata (not its chunks)."""
+
+    import shutil
+
+    meta = get_document(document_id)
+    shutil.rmtree(_doc_dir(document_id), ignore_errors=True)
+
+    file_path = meta.get("file_path")
+    if file_path:
+        try:
+            from pathlib import Path
+            path = Path(file_path)
+            if path.is_file() and config.UPLOAD_DIR.resolve() in path.resolve().parents:
+                path.unlink()
+        except OSError:
+            pass
+
+    return meta
 
 
 def list_documents():
@@ -244,9 +278,11 @@ def save_new_version(document_id, pages, summary, edits):
 def _restore_from_vector_store(document_id):
     """
     Documents uploaded before this store existed only live in
-    ChromaDB. Chunking is deterministic (fixed size + overlap
-    per page), so the page text can be rebuilt exactly from the
-    stored chunks. Returns True if the document was restored.
+    ChromaDB. Their chunking was deterministic (fixed size +
+    overlap per page), so the page text can be rebuilt exactly
+    from the stored chunks. Returns True if the document was
+    restored. Newer (structure-aware) chunks always have a
+    document.json, so they are never restored this way.
     """
 
     from vector_store import get_collection
@@ -264,6 +300,9 @@ def _restore_from_vector_store(document_id):
         return False
 
     metadatas = result["metadatas"]
+    if any(m.get("chunker") for m in metadatas):
+        return False
+
     total_pages = max(m.get("total_pages", m["page_number"]) for m in metadatas)
     filename = metadatas[0].get("filename", f"{document_id}.pdf")
 
@@ -279,7 +318,7 @@ def _restore_from_vector_store(document_id):
         if not chunks:
             pages.append("")
             continue
-        text = chunks[0] + "".join(c[config.CHUNK_OVERLAP:] for c in chunks[1:])
+        text = chunks[0] + "".join(c[config.LEGACY_CHUNK_OVERLAP:] for c in chunks[1:])
         pages.append(text)
 
     create_document(

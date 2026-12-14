@@ -9,7 +9,21 @@ const state = {
   sessionId: null,
   pendingEdits: [],
   busy: false,
+  library: localStorage.getItem("eda-library-search") === "1",
 };
+
+// Short labels for the document badges.
+const TYPE_LABELS = { pdf: "PDF", docx: "DOC", txt: "TXT", md: "MD", csv: "CSV", html: "HTML", web: "WEB" };
+const ALLOWED_EXTENSIONS = [".pdf", ".docx", ".txt", ".md", ".markdown", ".csv", ".html", ".htm"];
+
+function typeLabel(doc) {
+  return TYPE_LABELS[(doc && doc.source_type) || "pdf"] || "DOC";
+}
+
+function unitName(doc, count) {
+  const unit = (doc && doc.unit) || "page";
+  return count === 1 ? unit : `${unit}s`;
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -149,8 +163,11 @@ async function loadStatus() {
   try {
     const info = await api("/status");
     const m = info.models || {};
+    const rag = info.rag || {};
     $("status-text").textContent = `Agent: ${m.agent}`;
-    status.title = `Agent model: ${m.agent}\nEmbeddings: ${m.embeddings}\n/ask model: ${m.ask}`;
+    status.title =
+      `Agent model: ${m.agent}\nEmbeddings: ${m.embeddings}\n/ask model: ${m.ask}` +
+      `\nRetrieval: ${rag.retrieval || "vector"}\nReranker: ${rag.reranker || "none"}`;
     status.classList.remove("bad");
   } catch (error) {
     $("status-text").textContent = "Server not reachable";
@@ -165,8 +182,7 @@ async function loadStatus() {
 const dropzone = $("dropzone");
 
 $("file-input").addEventListener("change", () => {
-  const file = $("file-input").files[0];
-  if (file) uploadFile(file);
+  uploadFiles([...$("file-input").files]);
 });
 
 ["dragenter", "dragover"].forEach((type) =>
@@ -182,41 +198,81 @@ $("file-input").addEventListener("change", () => {
   })
 );
 dropzone.addEventListener("drop", (event) => {
-  const file = event.dataTransfer.files[0];
-  if (file) uploadFile(file);
+  uploadFiles([...event.dataTransfer.files]);
 });
 
-async function uploadFile(file) {
+function ingestSummary(result) {
+  const ocr = result.ocr_pages && result.ocr_pages.length ? `, ${result.ocr_pages.length} scanned page(s) read with OCR` : "";
+  return `✓ ${result.filename}: ${result.total_pages} ${unitName(result, result.total_pages)}, ${result.total_chunks} chunks indexed${ocr}.`;
+}
+
+async function uploadFiles(files) {
   const msg = $("upload-msg");
-  if (!file.name.toLowerCase().endsWith(".pdf")) {
-    msg.className = "hint error";
-    msg.textContent = "Please choose a PDF file.";
+  const ok = files.filter((f) => ALLOWED_EXTENSIONS.some((ext) => f.name.toLowerCase().endsWith(ext)));
+  if (!ok.length) {
+    if (files.length) {
+      msg.className = "hint error";
+      msg.textContent = "Please choose a PDF, Word (.docx), CSV, TXT, Markdown or HTML file.";
+    }
     return;
   }
 
-  msg.className = "hint";
-  msg.textContent = `Reading and indexing ${file.name}... large PDFs can take a minute.`;
   dropzone.classList.add("busy");
-  dropzone.querySelector(".dz-title").textContent = "Indexing...";
+  let last = null;
+  const done = [];
 
   try {
-    const form = new FormData();
-    form.append("file", file);
-    const result = await api("/upload", { method: "POST", body: form });
+    for (const [i, file] of ok.entries()) {
+      msg.className = "hint";
+      msg.textContent = `Reading and indexing ${file.name}${ok.length > 1 ? ` (${i + 1} of ${ok.length})` : ""}... large files can take a minute.`;
+      dropzone.querySelector(".dz-title").textContent = "Indexing...";
+      try {
+        const form = new FormData();
+        form.append("file", file);
+        last = await api("/upload", { method: "POST", body: form });
+        done.push(ingestSummary(last));
+      } catch (error) {
+        done.push(`✗ ${file.name}: ${error.message}`);
+      }
+    }
+    const failed = done.some((line) => line.startsWith("✗"));
+    msg.className = failed ? "hint error" : "hint ok";
+    msg.textContent = done.join("\n");
+    if (last) {
+      toast(ok.length > 1 ? `${done.length - (failed ? 1 : 0)} documents ready` : `${last.filename} is ready to chat`, "success");
+      await loadDocuments();
+      await selectDocument(last.document_id);
+    }
+  } finally {
+    dropzone.classList.remove("busy");
+    dropzone.querySelector(".dz-title").textContent = "Drop files here";
+    $("file-input").value = "";
+  }
+}
+
+$("url-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const url = $("url-input").value.trim();
+  if (!url) return;
+  const msg = $("upload-msg");
+  msg.className = "hint";
+  msg.textContent = `Downloading and indexing ${url}...`;
+  $("url-btn").disabled = true;
+  try {
+    const result = await postJson("/ingest/url", { url });
     msg.className = "hint ok";
-    msg.textContent = `✓ ${result.filename}: ${result.total_pages} pages, ${result.total_chunks} chunks indexed.`;
+    msg.textContent = ingestSummary(result);
+    $("url-input").value = "";
     toast(`${result.filename} is ready to chat`, "success");
     await loadDocuments();
     await selectDocument(result.document_id);
   } catch (error) {
     msg.className = "hint error";
-    msg.textContent = `Upload failed: ${error.message}`;
+    msg.textContent = `Could not add the page: ${error.message}`;
   } finally {
-    dropzone.classList.remove("busy");
-    dropzone.querySelector(".dz-title").textContent = "Drop a PDF here";
-    $("file-input").value = "";
+    $("url-btn").disabled = false;
   }
-}
+});
 
 // ---------------------------------------------------------
 // Documents
@@ -243,23 +299,64 @@ function renderDocuments() {
     item.style.animationDelay = `${i * 0.04}s`;
     if (doc.document_id === state.documentId) item.classList.add("active");
 
-    const badge = el("div", "doc-badge", "PDF");
+    const badge = el("div", "doc-badge", typeLabel(doc));
     badge.style.background = docGradient(doc.filename);
     item.appendChild(badge);
 
-    const info = el("div");
+    const info = el("div", "info");
     info.appendChild(el("div", "name", doc.filename));
     const sub = el("div", "sub");
-    sub.append(`${doc.total_pages} pages · `);
+    sub.append(`${doc.total_pages} ${unitName(doc, doc.total_pages)} · `);
     sub.appendChild(el("span", "pill", `v${doc.current_version}`));
     sub.append(` · ${relativeTime(doc.created_at)}`);
     info.appendChild(sub);
     item.appendChild(info);
 
-    item.title = doc.document_id;
+    // Delete: first click arms the button, second click deletes.
+    const del = el("button", "doc-del", "✕");
+    del.type = "button";
+    del.title = "Delete this document";
+    del.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (!del.classList.contains("armed")) {
+        del.classList.add("armed");
+        del.textContent = "Delete?";
+        setTimeout(() => { del.classList.remove("armed"); del.textContent = "✕"; }, 3000);
+        return;
+      }
+      deleteDocument(doc);
+    });
+    item.appendChild(del);
+
+    item.title = doc.url || doc.document_id;
     item.addEventListener("click", () => selectDocument(doc.document_id));
     list.appendChild(item);
   });
+}
+
+async function deleteDocument(doc) {
+  try {
+    await api(`/documents/${doc.document_id}`, { method: "DELETE" });
+    localStorage.removeItem(sessionKey(doc.document_id));
+    toast(`Deleted ${doc.filename}`);
+    if (state.documentId === doc.document_id) {
+      state.documentId = null;
+      state.sessionId = null;
+      state.pendingEdits = [];
+      $("doc-title").textContent = "No document selected";
+      $("doc-meta").textContent = "";
+      document.querySelector(".doc-icon").textContent = "DOC";
+      $("versions-panel").hidden = true;
+      $("new-chat-btn").disabled = true;
+      $("messages").innerHTML = "";
+      showWelcome();
+      renderPending();
+      setBusy(false);
+    }
+    await loadDocuments();
+  } catch (error) {
+    toast(`Delete failed: ${error.message}`, "error");
+  }
 }
 
 function currentDocument() {
@@ -276,6 +373,7 @@ async function selectDocument(documentId) {
   const doc = currentDocument();
   $("doc-title").textContent = doc ? doc.filename : documentId;
   document.querySelector(".doc-icon").style.background = doc ? docGradient(doc.filename) : "";
+  document.querySelector(".doc-icon").textContent = typeLabel(doc);
   updateDocMeta();
   $("new-chat-btn").disabled = false;
   setBusy(false);
@@ -289,7 +387,8 @@ async function selectDocument(documentId) {
 function updateDocMeta() {
   const doc = currentDocument();
   $("doc-meta").textContent = doc
-    ? `${doc.total_pages} pages · version ${doc.current_version}`
+    ? `${doc.total_pages} ${unitName(doc, doc.total_pages)} · version ${doc.current_version}` +
+      (doc.url ? ` · ${doc.url}` : "")
     : "";
 }
 
@@ -367,15 +466,37 @@ function addMessage(role, text, extras = {}) {
   if (extras.sources && extras.sources.length) {
     const sources = el("div", "sources");
     sources.appendChild(el("span", "label", "Sources"));
-    const pages = [...new Set(extras.sources.map((s) => s.page_number))].sort((a, b) => a - b);
-    for (const page of pages) {
-      const how = extras.sources
-        .filter((s) => s.page_number === page)
-        .map((s) => (s.type === "read" ? "read in full" : "found by search"));
-      const chip = el("span", "chip");
+    // One chip per (document, page). Other documents (library search) get their name.
+    const groups = new Map();
+    for (const s of extras.sources) {
+      const docId = s.document_id || state.documentId;
+      const key = `${docId}|${s.page_number}`;
+      if (!groups.has(key)) groups.set(key, { docId, page: s.page_number, items: [] });
+      groups.get(key).items.push(s);
+    }
+    const sorted = [...groups.values()].sort((a, b) =>
+      (a.docId === state.documentId ? 0 : 1) - (b.docId === state.documentId ? 0 : 1) ||
+      String(a.docId).localeCompare(String(b.docId)) || a.page - b.page);
+    for (const g of sorted) {
+      const other = g.docId !== state.documentId;
+      const doc = state.documents.find((d) => d.document_id === g.docId);
+      const first = g.items.find((s) => s.filename) || g.items[0];
+      const unit = first.unit || (doc && doc.unit) || "page";
+      const section = (g.items.find((s) => s.section) || {}).section || "";
+      const how = g.items.map((s) => (s.type === "read" ? "read in full" : "found by search"));
+
+      const chip = el("span", other ? "chip other" : "chip");
       chip.appendChild(svgIcon(PAGE_ICON));
-      chip.append(`p. ${page}`);
-      chip.title = `Page ${page}: ${[...new Set(how)].join(" and ")}`;
+      const name = other ? `${first.filename || (doc && doc.filename) || "other doc"} · ` : "";
+      chip.append(`${name}${unit === "page" ? "p." : "§"} ${g.page}`);
+      if (section) chip.appendChild(el("span", "sec", `· ${section.split(" > ").pop()}`));
+
+      const score = g.items.map((s) => s.scores).find(Boolean);
+      const scoreText = score
+        ? `\nRanks: ${["vector_rank", "bm25_rank", "rerank"].filter((k) => k in score).map((k) => `${k.replace("_rank", "")} ${score[k]}`).join(", ")}`
+        : "";
+      chip.title = `${other ? first.filename + ", " : ""}${unit} ${g.page}${section ? ` (${section})` : ""}: ` +
+        `${[...new Set(how)].join(" and ")}${scoreText}`;
       sources.appendChild(chip);
     }
     bubble.appendChild(sources);
@@ -541,6 +662,7 @@ async function sendMessage(message) {
       document_id: state.documentId,
       session_id: state.sessionId,
       message,
+      library_search: state.library,
     });
 
     state.sessionId = result.session_id;
@@ -731,3 +853,14 @@ $("reject-all-btn").addEventListener("click", () => rejectEdits(state.pendingEdi
     await selectDocument(state.documents[0].document_id);
   }
 })();
+
+// ---------------------------------------------------------
+// "Search all docs" toggle (agent's search_library tool)
+// ---------------------------------------------------------
+
+$("library-toggle").checked = state.library;
+$("library-toggle").addEventListener("change", (event) => {
+  state.library = event.target.checked;
+  localStorage.setItem("eda-library-search", state.library ? "1" : "0");
+  toast(state.library ? "The agent can now search all your documents" : "Searching this document only");
+});

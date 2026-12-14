@@ -20,7 +20,7 @@
       </div>
       <div>
         <h1>Enterprise Document Assistant</h1>
-        <p class="tagline">Ask, cite and edit your PDFs with a local AI agent</p>
+        <p class="tagline">Ask, cite and edit your documents with a local AI agent</p>
       </div>
     </div>
     <div class="top-actions">
@@ -36,15 +36,19 @@
     <!-- LEFT: upload, documents, versions -->
     <aside class="sidebar glass">
       <section class="panel">
-        <h2><span class="num">01</span> Upload a PDF</h2>
+        <h2><span class="num">01</span> Add documents</h2>
         <form id="upload-form">
           <label id="dropzone" class="dropzone" for="file-input">
-            <input id="file-input" type="file" accept="application/pdf,.pdf">
+            <input id="file-input" type="file" multiple accept=".pdf,.docx,.txt,.md,.markdown,.csv,.html,.htm">
             <svg viewBox="0 0 24 24" class="dz-icon" aria-hidden="true"><path d="M12 16V4m0 0-4.5 4.5M12 4l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-            <span class="dz-title">Drop a PDF here</span>
-            <span class="dz-sub">or click to browse</span>
+            <span class="dz-title">Drop files here</span>
+            <span class="dz-sub">PDF, Word, CSV, TXT, Markdown or HTML</span>
             <span class="dz-progress" aria-hidden="true"></span>
           </label>
+        </form>
+        <form id="url-form" class="url-form">
+          <input id="url-input" type="url" placeholder="or paste a web page link" aria-label="Web page address">
+          <button type="submit" class="ghost small" id="url-btn">Add</button>
         </form>
         <p id="upload-msg" class="hint"></p>
       </section>
@@ -52,7 +56,7 @@
       <section class="panel">
         <h2><span class="num">02</span> Your documents <span id="doc-count" class="count"></span></h2>
         <ul id="doc-list" class="doc-list"></ul>
-        <p id="doc-empty" class="hint">No documents yet. Upload a PDF to start.</p>
+        <p id="doc-empty" class="hint">No documents yet. Add a file or a web page to start.</p>
       </section>
 
       <section class="panel" id="versions-panel" hidden>
@@ -71,18 +75,26 @@
             <div id="doc-meta" class="hint"></div>
           </div>
         </div>
+        <div class="header-actions">
+        <label class="switch" title="Let the agent also search every other document in your library">
+          <input type="checkbox" id="library-toggle">
+          <span class="track" aria-hidden="true"></span>
+          <span>Search all docs</span>
+        </label>
         <button id="new-chat-btn" class="ghost" disabled>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
           New chat
         </button>
+        </div>
       </div>
 
       <div id="messages" class="messages">
         <div class="welcome">
           <div class="orb big" aria-hidden="true"></div>
           <h3>Hi! I'm your document agent.</h3>
-          <p>Upload or pick a PDF on the left. I can answer questions with page citations,
-             and propose edits that you approve before anything changes.</p>
+          <p>Add or pick a document on the left. I use hybrid search (meaning + keywords)
+             to answer with citations, can search your whole library, and propose edits
+             that you approve before anything changes.</p>
         </div>
       </div>
 
