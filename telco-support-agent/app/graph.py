@@ -86,6 +86,20 @@ def last_user_text(state: SupportState) -> str:
     return ""
 
 
+def account_facts(customer_id: str) -> str:
+    """Plan + latest bill as plain text, so the ticket drafter uses real numbers."""
+    customer = db.get_customer(customer_id) or {}
+    bills = db.get_bills(customer_id, limit=1)
+    lines = [f"Customer ID: {customer_id}, city: {customer.get('city')}, "
+             f"plan: {customer.get('plan_name')} (Rs {customer.get('plan_price')})"]
+    if bills:
+        b = bills[0]
+        lines.append(f"Latest bill {b['month']}: plan Rs {b['plan_charge']}, extra data Rs {b['extra_data']}, "
+                     f"roaming Rs {b['roaming']}, VAS (caller tunes etc.) Rs {b['vas']}, GST Rs {b['tax']}, "
+                     f"total Rs {b['total']}, due {b['due_date']}, {b['status']}")
+    return "\n".join(lines)
+
+
 def build_graph(llm: BaseChatModel, vector_store, checkpointer=None):
     """Wire up all nodes and edges. Dependencies are passed in, so tests
     can use a fake LLM and an in-memory vector store."""
@@ -135,7 +149,13 @@ def build_graph(llm: BaseChatModel, vector_store, checkpointer=None):
     drafter = llm.with_structured_output(TicketDraft)
 
     def draft_ticket(state: SupportState):
-        draft = drafter.invoke([SystemMessage(TICKET_DRAFT_PROMPT), *recent_messages(state)])
+        # Ground the draft in REAL account data. Without this, the LLM only sees
+        # the chat; if the chat never mentioned the amount, it invents one
+        # (seen in testing: "$5 on 2023-10-15" instead of "Rs 49, Nov 2026").
+        facts = account_facts(state["customer_id"])
+        draft = drafter.invoke([SystemMessage(TICKET_DRAFT_PROMPT),
+                                SystemMessage(f"Customer account facts (trusted data):\n{facts}"),
+                                *recent_messages(state)])
         return {"ticket_draft": draft.model_dump()}
 
     def human_approval(state: SupportState) -> Command[Literal["create_ticket", "__end__"]]:

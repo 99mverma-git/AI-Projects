@@ -79,6 +79,16 @@ Fill the fields:
 - category: billing, network, sim or other.
 - priority: P1 (service completely down for business/emergency), P2 (service down or wrong charges),
             P3 (degraded service), P4 (general request).
-- summary: one or two clear sentences a support engineer can act on. Include amounts, dates or
-           areas mentioned in the conversation. Do not invent facts.
+- summary: one or two clear sentences a support engineer can act on.
+
+Facts rule (very important):
+- If the complaint is about a charge, FIND the matching line in "Customer account facts" and put
+  its amount and bill month in the summary. Caller tunes and OTT add-ons are the "VAS" line;
+  roaming is the "roaming" line; data over the limit is the "extra data" line.
+  Example: "Customer disputes the Rs 49 VAS (caller tune) charge on the 2026-11 bill and requests a refund."
+- Use ONLY amounts, dates, months and areas that appear in the conversation or in the
+  account facts. Never invent a number or a date.
+- All amounts are in Indian Rupees: write "Rs 49", never "$".
+- Only if a detail is truly not in the conversation or the account facts, leave it out.
+  Do not write sentences like "no amount mentioned".
 """

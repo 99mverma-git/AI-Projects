@@ -81,6 +81,18 @@ def test_ticket_needs_approval_then_is_created(make_service):
     assert len(tickets) == 1 and tickets[0]["summary"] == "Edited by human"
 
 
+def test_ticket_drafter_sees_real_account_facts(make_service):
+    # Regression test: the drafter once invented "$5 on 2023-10-15" because it
+    # only saw the chat. It must now receive the real bill data.
+    llm = ScriptedLLM(structured=[route("ticket"), draft()])
+    make_service(llm).chat("C1001", "s1", "Raise a complaint about the caller tune charge")
+
+    drafter_messages = [msgs for name, msgs in llm.structured_seen if name == "TicketDraft"][0]
+    prompt_text = " ".join(m.content for m in drafter_messages)
+    assert "VAS (caller tunes etc.) Rs 49.0" in prompt_text
+    assert "2026-11" in prompt_text
+
+
 def test_rejected_ticket_is_not_created(make_service):
     service = make_service(ScriptedLLM(structured=[route("ticket"), draft()]))
     service.chat("C1001", "s1", "Raise a complaint")
