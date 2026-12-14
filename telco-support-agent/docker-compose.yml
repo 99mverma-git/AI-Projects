@@ -1,0 +1,20 @@
+# Runs the API in Docker and uses Ollama running on your machine.
+#   docker compose up --build      then open http://localhost:8000/docs
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file: .env
+    environment:
+      # Inside Docker, "localhost" is the container itself.
+      # host.docker.internal points to your machine, where Ollama runs.
+      OLLAMA_URL: http://host.docker.internal:11434
+      DATA_DIR: /app/runtime
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - telco-data:/app/runtime     # keeps the DB, memory and vectors between restarts
+
+volumes:
+  telco-data:
