@@ -30,12 +30,14 @@ class ScriptedLLM(BaseChatModel):
     _replies: list = PrivateAttr(default_factory=list)
     _structured: list = PrivateAttr(default_factory=list)
     seen: list = []                     # every prompt the fake received
+    structured_seen: list = []          # (schema name, messages) for structured calls
 
     def __init__(self, replies=None, structured=None, **kwargs):
         super().__init__(**kwargs)
         self._replies = list(replies or [])
         self._structured = list(structured or [])
         self.seen = []
+        self.structured_seen = []
 
     @property
     def _llm_type(self) -> str:
@@ -55,6 +57,7 @@ class ScriptedLLM(BaseChatModel):
 
     def with_structured_output(self, schema, **kwargs: Any):
         def _next(_messages):
+            self.structured_seen.append((schema.__name__, _messages))
             if not self._structured:
                 raise AssertionError("ScriptedLLM ran out of structured outputs")
             item = self._structured.pop(0)
