@@ -1,0 +1,24 @@
+# Agent framework
+langgraph>=1.0
+langgraph-checkpoint-sqlite>=3.0
+langchain>=1.0
+langchain-core>=1.0
+langchain-text-splitters>=1.0
+
+# LLM providers (both free: Ollama local, Groq free tier)
+langchain-ollama>=1.0
+langchain-groq>=1.0
+
+# RAG vector store
+langchain-chroma>=1.0
+chromadb>=1.0
+
+# Observability + evaluation
+langsmith>=0.4
+
+# API
+fastapi[standard]
+python-dotenv
+
+# Tests
+pytest
