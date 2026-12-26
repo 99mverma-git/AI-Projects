@@ -29,17 +29,24 @@ def generate_embedding(text):
     return generate_embeddings([text])[0]
 
 
-def generate(prompt, model=None, options=None):
-    """Single-shot text completion (used by the simple /ask endpoint)."""
+def generate(prompt, model=None, options=None, format=None):
+    """
+    Single-shot text completion (used by /ask and query rewriting).
+    Pass format="json" to force the model to reply with valid JSON.
+    """
+
+    payload = {
+        "model": model or config.LLM_MODEL,
+        "prompt": prompt,
+        "stream": False,
+        "options": options or {},
+    }
+    if format:
+        payload["format"] = format
 
     response = requests.post(
         f"{config.OLLAMA_URL}/api/generate",
-        json={
-            "model": model or config.LLM_MODEL,
-            "prompt": prompt,
-            "stream": False,
-            "options": options or {},
-        },
+        json=payload,
         timeout=config.OLLAMA_TIMEOUT,
     )
     response.raise_for_status()

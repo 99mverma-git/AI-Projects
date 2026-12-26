@@ -9,9 +9,13 @@ It also includes a **document agent** (agentic AI): a tool-calling LLM that hold
 
 ## Features
 
-- Upload PDF documents through REST APIs.
-- Extract text from PDFs using PyMuPDF.
-- Split extracted text into overlapping chunks.
+- **Multi-format ingestion**: PDF (with OCR for scanned pages), Word (.docx), CSV, TXT, Markdown, HTML and any web page URL.
+- **Structure-aware chunking**: chunks follow headings, paragraphs and sentences, with overlap, and remember their section.
+- **Hybrid search**: vector search (meaning) + BM25 keyword search (exact terms), merged with Reciprocal Rank Fusion.
+- **Reranking** with a local cross-encoder (optional install).
+- **Query rewriting**: an LLM turns follow-up questions into standalone queries plus alternative phrasings.
+- **Metadata filters** (documents, file type, page range, section) and **multi-document search**.
+- **Numbered citations** in answers ([1], [2]) mapped to file, page/section and passage.
 - Generate text embeddings using Ollama.
 - Store document embeddings in ChromaDB.
 - Perform semantic search to retrieve relevant chunks.
@@ -25,6 +29,54 @@ It also includes a **document agent** (agentic AI): a tool-calling LLM that hold
 - Versioned edits (the original PDF is never changed) with re-indexing of edited pages.
 - Export any version to Markdown or DOCX.
 - Browser chat UI (no build step): upload, chat with citations, apply/reject edits, download versions.
+
+## Advanced RAG (phase 1)
+
+    file / URL --> loader --> pages --> structure-aware chunks
+                                           |  "filename | section" header
+                                           v
+                                    embeddings (Ollama) --> ChromaDB
+    question
+       |-- query rewriting (LLM, optional) --> 1-3 queries
+       |-- vector search (ChromaDB)  --+
+       |-- keyword search (BM25)     --+--> Reciprocal Rank Fusion
+                                              |
+                                   cross-encoder rerank (optional)
+                                              v
+                              top chunks --> numbered context --> LLM
+                                              v
+                                   answer with [1] [2] citations
+
+| Technique | Where | Why it matters |
+|-----------|-------|----------------|
+| Multi-format loaders | `rag/loaders.py` | Real companies have Word, CSV, web pages and scans, not only PDFs |
+| OCR fallback | `rag/loaders.py` | Scanned PDF pages have no text layer; Tesseract reads them |
+| Structure-aware chunking | `rag/chunker.py` | Never cuts mid-sentence; chunks keep their section heading |
+| Contextual chunk headers | `rag/chunker.py` | Embedding "file / section" with each chunk helps short chunks match |
+| BM25 (from scratch) | `rag/bm25.py` | Finds exact terms vectors miss: codes, names, numbers |
+| Reciprocal Rank Fusion | `rag/fusion.py` | Merges rankings with different score scales |
+| Cross-encoder reranking | `rag/reranker.py` | Reads question + passage together for precise ordering |
+| Query rewriting / multi-query | `rag/query_rewriter.py` | Fixes vague follow-ups and raises recall |
+| Metadata filters | `rag/filters.py` | Narrow by document, type, pages or section |
+| Citations | `rag/citations.py` | Every claim points to a verifiable passage |
+
+Try `POST /search` with `"mode": "vector"`, `"keyword"` and `"hybrid"` to compare
+the three retrieval methods on your own documents. Each result shows its
+vector rank, BM25 rank, fused score and rerank score.
+
+**Optional extras on a Mac**
+
+    pip install -r requirements-rerank.txt   # cross-encoder reranking (~1 GB, downloads a 90 MB model once)
+    brew install tesseract                   # OCR for scanned PDFs
+
+Without them the app still works: reranking is skipped and scanned pages stay empty.
+
+Settings (environment variables): `CHUNK_SIZE` (800), `CHUNK_OVERLAP` (150),
+`RERANKER` (`auto` / `cross-encoder` / `none`), `QUERY_REWRITE` (`true`),
+`REWRITE_MODEL`, `OCR_ENABLED` (`true`), `RETRIEVAL_CANDIDATES` (20).
+
+Documents uploaded before this version keep working. To give them the new
+section-aware chunks, delete and upload them again.
 
 ## Architecture
 
@@ -139,8 +191,10 @@ enterprise-document-assistant/
 |-- config.py              Settings (models, paths) from environment variables
 |-- ollama_client.py       Ollama embed / generate / chat calls
 |-- vector_store.py        Shared ChromaDB collection
-|-- indexing.py            Page -> chunks -> embeddings -> ChromaDB
-|-- semantic_retrieval.py  Semantic search within one document
+|-- indexing.py            Pages -> chunks -> embeddings -> ChromaDB
+|-- rag/                   Advanced RAG: loaders, chunker, BM25, fusion,
+|                          reranker, query rewriter, filters, citations, retriever
+|-- semantic_retrieval.py  Plain vector search within one document (phase 0)
 |-- document_store.py      Persistent documents, versions and text edits
 |-- exporter.py            Markdown / DOCX export
 |-- static/                Web UI (index.html, app.js, style.css)
@@ -248,12 +302,15 @@ start Ollama and try again.
 |--------|----------|-------------|
 | GET | / | Web UI (open in a browser) |
 | GET | /status | Application status and configured models |
-| POST | /upload | Upload and process a PDF |
+| POST | /upload | Upload a PDF, DOCX, CSV, TXT, MD or HTML file |
+| POST | /ingest/url | Download and index a web page (or a PDF/CSV link) |
+| DELETE | /documents/{document_id} | Delete a document and its chunks |
+| POST | /search | Retrieval only: hybrid / vector / keyword, with filters and scores |
 | GET | /documents | List uploaded documents |
 | GET | /documents/{document_id} | Document text (latest, or `?version=N`) |
 | GET | /documents/{document_id}/versions | Version history with applied edits |
 | GET | /documents/{document_id}/export | Download as `?format=md` or `docx` (optional `version`) |
-| POST | /ask | Single-shot RAG question answering |
+| POST | /ask | RAG answer with numbered citations (one, several or all documents) |
 | POST | /agent/chat | Chat with the document agent (Q&A and edits) |
 | GET | /agent/sessions/{session_id} | Conversation history and pending edits |
 | POST | /agent/sessions/{session_id}/edits/apply | Apply pending edits (all or `edit_ids`) |
@@ -262,11 +319,20 @@ start Ollama and try again.
 ## Example Question
 
     {
-      "document_id": "YOUR_DOCUMENT_ID",
-      "question": "What is the annual leave entitlement?"
+      "question": "What is the annual leave entitlement?",
+      "document_ids": ["DOC_ID_1", "DOC_ID_2"],
+      "source_types": ["pdf", "docx"],
+      "page_from": 1,
+      "section": "leave"
     }
 
-The API returns an answer along with retrieved chunk information and source page references.
+Every filter is optional; with none, all documents are searched. The API
+returns the answer with `[n]` markers, a `citations` list (file, page or
+section, heading, passage, scores, and whether the answer used it), the
+rewritten queries and a retrieval trace.
+
+In the web UI, turn on **Search all docs** to let the agent use its
+`search_library` tool across every document.
 
 ## How RAG Works in This Project
 
@@ -290,12 +356,12 @@ chat model), so it runs anywhere:
 
 ## Future Enhancements
 
-- Support for DOCX and additional document formats.
-- Improved answer evaluation and relevance filtering.
+- Phase 2: provider-agnostic LLM layer, structured output, streaming, guardrails.
+- Phase 3: multi-agent workflow (LangGraph), long-term memory, MCP server.
+- Phase 4: RAG evaluation (RAGAS / DeepEval) and tracing.
 - Authentication and user-level document access.
 - Streaming agent responses.
 - Write edits back into DOCX/PDF layout instead of plain text exports.
-- Automated RAG evaluation.
 
 ## Author
 

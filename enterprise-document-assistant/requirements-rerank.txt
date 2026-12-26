@@ -1,0 +1,4 @@
+# Optional: local cross-encoder reranking (better answers, ~1 GB with PyTorch).
+#   pip install -r requirements-rerank.txt
+# The model (~90 MB) downloads from Hugging Face the first time it is used.
+sentence-transformers>=3.0
